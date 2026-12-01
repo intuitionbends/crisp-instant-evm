@@ -37,7 +37,7 @@ contract GasTest is Base {
         for (uint256 i; i < n; ++i) {
             UpDownVault.CallIntent memory it = _intent(players[i], uint8(i % 2), 5 * USDT, 30);
             items[i] = _item(it, keys[i], 190, 100, 0);
-            out[i] = Opened({id: vault.hashIntent(it), rec: _record(items[i], rs[0].reading, 0)});
+            out[i] = _opened(vault.hashIntent(it), _record(items[i], rs[0].reading, 0));
         }
     }
 
@@ -55,7 +55,7 @@ contract GasTest is Base {
         seq += 1;
         UpDownVault.SettleItem[] memory sitems = new UpDownVault.SettleItem[](n);
         for (uint256 i; i < n; ++i) {
-            sitems[i] = UpDownVault.SettleItem({id: calls[i].id, call: calls[i].rec, prev: 0, settle: 1});
+            sitems[i] = UpDownVault.SettleItem({id: calls[i].id, call: calls[i].rec, evidence: _idx(0, 1)});
         }
         UpDownVault.SignedReading[] memory srs =
             _two(_reading(MATCH, seq, 629, 1_000), _reading(MATCH, seq + 1, 630, 1_100));
@@ -83,7 +83,7 @@ contract GasTest is Base {
         if (sharedSettleReading) {
             srs = _two(_reading(MATCH, seq, 629, 1_000), _reading(MATCH, seq + 1, 630, 1_200));
             for (uint256 i; i < n; ++i) {
-                sitems[i] = UpDownVault.SettleItem({id: calls[i].id, call: calls[i].rec, prev: 0, settle: 1});
+                sitems[i] = UpDownVault.SettleItem({id: calls[i].id, call: calls[i].rec, evidence: _idx(0, 1)});
             }
         } else {
             // Worst case: every call brings its own pair of readings.
@@ -92,7 +92,7 @@ contract GasTest is Base {
                 srs[2 * i] = _reading(MATCH, seq + uint64(2 * i), 629, 1_000);
                 srs[2 * i + 1] = _reading(MATCH, seq + uint64(2 * i) + 1, 630, 1_200);
                 sitems[i] =
-                    UpDownVault.SettleItem({id: calls[i].id, call: calls[i].rec, prev: 2 * i, settle: 2 * i + 1});
+                    UpDownVault.SettleItem({id: calls[i].id, call: calls[i].rec, evidence: _idx(2 * i, 2 * i + 1)});
             }
         }
         bytes memory settleData = abi.encodeCall(UpDownVault.settleCalls, (sitems, srs));

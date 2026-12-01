@@ -3,6 +3,12 @@
 An internal security review and test campaign on `src/UpDownVault.sol`, done before any deployment. It does not
 replace the independent audit the plan requires before mainnet.
 
+> **Version.** The line-by-line review below covers **v1**, the vault as first committed (`e047d95`) and deployed to
+> BSC testnet. The vault has since become **v2**, with rule modules ([RULE-MODULES.md](RULE-MODULES.md)). v2 was tested
+> in full (unit, hostile-module, fuzz and invariant runs, and Slither), but it has not had a second line-by-line
+> review. See "v2: rule modules" at the end. A-15 was found in v2's deep invariant run. The bug it fixes is also in v1,
+> and so in the testnet deployment.
+
 - **Source reviewed:** `src/UpDownVault.sol`, SHA-256 `60692fc76295dd2f…` after the fixes and the key rotation below.
   This is the source as first committed, in `e047d95`.
 - **Method:** a line-by-line review of every function against each party that could act against the vault. Each
@@ -34,6 +40,7 @@ pay out other than as the signed readings say.
 | A-12 | Info | A call's length and the entry reading's clock are not bounded on chain | Open |
 | A-13 | Info | An intent signed before an `exit` can still open after it, until its deadline | Open |
 | A-14 | Info | Operator and oracle together can settle against users | Open (the plan's trust model) |
+| A-15 | Low | A day's profit let open stakes pass the daily loss limit across midnight | **Fixed** in v2 (still in v1 and the testnet deploy) |
 | S-1 | Info | Events were emitted after token transfers | **Fixed** (Slither) |
 | S-2 | Info | Admin, fee-recipient and pause events did not index their addresses | **Fixed** (Slither) |
 
@@ -134,7 +141,9 @@ their listed reasons"), but it is the main way the house could be unfair while e
 
 Options, cheapest first:
 - The reconciler alerts on voids that follow a decided reading, and on void rates per match.
-- `late_tick` voids carry their proof: the same consecutive reading pair, showing the overshoot.
+- `late_tick` voids carry their proof: the same consecutive reading pair, showing the overshoot. **Done in v2:**
+  module 1 itself proves a late settle and returns a `late_tick` void through `settleCalls`. `voidCalls` still takes
+  any non-zero label, so A-05 stays open for every other reason.
 - Other voids are allowed only before the settle time, or only with a reading showing why (the match gone, the clock
   stopped).
 
@@ -173,6 +182,23 @@ address would freeze everything in it. Deploy only on the token the vault was te
 The engine offers 30 or 60 seconds (15 for F1) and takes calls only once a game has started. The vault checks only
 `length > 0`. A user-signed call with a huge length stays open until it is voided or the user exits.
 
+v2: the length, the lateness allowed and the entry lag are now signed terms that module 1 reads. The lateness and the
+entry lag are capped at deploy (20 s, 3 readings, the engine's own largest settings). The length still has no cap beyond `> 0`.
+
+### A-15 · Low · A day's profit let open stakes pass the daily loss limit across midnight (fixed in v2)
+
+**Before.** The limit check at open was today's net loss + open stakes + the new stake ≤ limit. Today's net loss is
+negative after a win. So a player up 1,225 USDT on a 1,500 limit could hold 1,835 USDT of open calls. If midnight
+passed before they settled, the profit no longer counted, and losing them booked 1,835 against the new day's 1,500.
+
+**Fix.** A day in profit counts as 0 at open: today's loss (if any) + open stakes + the new stake ≤ limit. Open
+stakes therefore never pass the limit on their own, and the invariant holds at every day boundary. A winner can
+still play on; profit just does not add room. Under the engine's one-open-call-per-player rule this changes almost
+nothing.
+
+**Found by** the 2,000 × 150 invariant run on v2 (`invariant_dailyLossNeverExceeded`, a win followed by two opens
+and a warp past midnight). **Tests:** `DailyLossTest.test_profitDoesNotBuyRoomPastTheLimit`, and the invariant.
+
 ### A-13 · Info · An intent signed before an `exit` can still open after it, until its deadline
 
 The intent carries no epoch, so within its deadline (60 seconds in the tests) it can open in the new epoch, if the
@@ -190,17 +216,18 @@ users here.
 
 Slither 0.11.6, all 102 detectors, on `src/` (tests and `lib/` excluded through `slither.config.json`). The first run
 found 34 results, none of them High severity. 11 were fixed (S-1 and S-2). The 23 left were each checked against the
-code:
+code. Re-run on v2: the same results, plus one more `timestamp` (the module delay in `addModule`)
+and one more `assembly` (the module call). `LineModule` has none. The counts below are v2's:
 
 | Detector | Count | Verdict |
 |---|---|---|
-| `timestamp` | 9 | Intended. Deadlines, permission expiry, the silence before `exit`, the key-change delay and the day of the daily loss limit are all measured in seconds to days. A validator's few seconds of clock leeway changes nothing material. Several of the nine are not timestamp comparisons at all (`stored == DONE`, a transfer's return value); Slither's taint tracking over-reaches |
+| `timestamp` | 10 | Intended. Deadlines, permission expiry, the silence before `exit`, the key-change delay and the day of the daily loss limit are all measured in seconds to days. A validator's few seconds of clock leeway changes nothing material. Several of the nine are not timestamp comparisons at all (`stored == DONE`, a transfer's return value); Slither's taint tracking over-reaches |
 | `uninitialized-local` | 6 | Intended. Batch totals and `back` start at zero, which is Solidity's default |
 | `incorrect-equality` | 3 | False positive. The detector looks for `balance == x` checks an attacker can upset. These compare a sentinel (`DONE`), a day number, and a stored fee balance that only the vault changes |
 | `low-level-calls` | 2 | Intended. The safe-transfer pattern for tokens that return `false` or nothing. Both outcomes are checked and covered by tests |
 | `divide-before-multiply` | 1 | False positive. `stakeUnits = stake / unit` is exact: a stake that is not a whole number of units is rejected (`BadStake`) before this line |
 | `missing-zero-check` | 1 | Intended. `transferAdmin(address(0))` cancels a proposal, and `acceptAdmin` refuses address 0 |
-| `assembly` | 1 | Intended. The bounded ERC-1271 call from A-04, which reads back 32 bytes only |
+| `assembly` | 2 | Intended. The bounded ERC-1271 call from A-04, which reads back 32 bytes only, and the module `staticcall`, which passes a fixed gas limit and reads back at most three words |
 
 ### S-1 · Info · Events were emitted after token transfers (fixed)
 
@@ -304,8 +331,28 @@ exercised, not merely passing.
 1. An independent audit (the plan's gate).
 2. A BSC testnet run with a real Kernel 0.3.1 account, signing a permission through the ZeroDev SDK, to confirm the
    ERC-1271 path end to end.
-3. Decide A-05. If voids are to carry proofs, that is a contract change and needs its own tests.
+3. Decide A-05. v2 proves `late_tick` through module 1; other void reasons still rest on the operator.
 4. Deploy with `keyChangeDelay` = 24 hours (chosen), and have monitoring page someone on every `KeyChangeProposed`
    (A-06). Reconsider 48 hours once the house pool and floats are large.
 5. Make the chain sink and the reconciler read `CallRejected` and `CallSkipped` (A-01, A-02).
 6. Optionally, a second static analyser (Aderyn) alongside Slither.
+7. A line-by-line review of v2's module code: the registry, `_callModule`, `_moduleOpen`, `_moduleDecide`, `LineModule`.
+
+## v2: rule modules
+
+The vault keeps the money, the accounts and every limit. A rule module answers two questions: may this call open
+(and what state to keep), and how did it come out (with a void label if void). The design is in
+[RULE-MODULES.md](RULE-MODULES.md). What changed for security:
+
+| Change | What could go wrong | What stops it | Tests |
+|---|---|---|---|
+| Modules are called with `staticcall` and a fixed gas limit (`moduleGasLimit`, 200,000 at deploy) | A module writes state, re-enters, burns gas or returns junk | `staticcall` makes writes and re-entry revert. Gas is capped, and the vault reverts `NotEnoughGas` if the operator sent too little to give the module its full limit. At most three words are read back, and each is range-checked. An open the module fails is rejected on its own (`ModuleFailed`); a settle it fails reverts the batch | `HostileModuleTest` (11 modules: reverting, gas-burning, short or out-of-range answers, state-writing, never deciding) |
+| The admin adds modules | A bad admin adds a module that decides against players | A module is announced and takes effect only after `keyChangeDelay` (24 hours). It applies only to calls whose signed intent names its id, so existing calls and other games are untouched. Its code hash is pinned at proposal and checked on every use | `RegistryTest` |
+| Admin or guardian can close a module | A module found faulty keeps taking calls | Closing stops new calls at once. Open calls still settle, void and exit. The admin reopens at once, like `unpause`, after the code is checked again (changed after the second review: with a delay, a mistaken guardian close would stop calls for 24 hours) | `RegistryTest`, `ScopeTest` |
+| Void labels are free `bytes32` | A void with no reason | `voidCalls` and module answers both refuse an empty label | `HostileModuleTest`, `UpDownVault.t.sol` |
+| The call's timing moved into signed terms | The operator picks timing against the player | The terms are inside the device-key signature. Module 1 caps the lateness and the entry lag | `PerGameTimingTest`, `LineModuleTest` |
+
+The v2 invariant handler drives two modules (module 1 and a toy that returns every outcome, void included) along with
+the v1 attacks. Forged settles include switching a call's module. Results: 2,000 runs × 150 calls with all 5
+invariants holding (after A-15), and every fuzz test at 20,000 runs.
+

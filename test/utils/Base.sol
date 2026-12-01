@@ -3,17 +3,24 @@ pragma solidity 0.8.28;
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {UpDownVault} from "../../src/UpDownVault.sol";
+import {Reading, Outcome} from "../../src/RuleModule.sol";
+import {LineModule} from "../../src/modules/LineModule.sol";
 import {MockUSDT, MockSmartAccount} from "./Mocks.sol";
 
-/// @notice Shared fixture: a vault on a mock 18-decimal USDT, an EOA player and a smart-account player, each with
-///         a device key, and helpers that sign permissions, intents and readings with Foundry's local keys.
+/// @notice Shared fixture: a vault on a mock 18-decimal USDT with module 1 (the line game) registered at deploy, an
+///         EOA player and a smart-account player, each with a device key, and helpers that sign permissions, intents
+///         and readings with Foundry's local keys.
 abstract contract Base is Test {
+    uint32 internal constant LINE = 1; // module id of the line game
+    uint32 internal constant LATE = 20; // the lateness limit players sign for (Dota's)
+    uint32 internal constant LAG = 3; // the entry lag players sign for
     uint256 internal constant CENT = 1e16;
     uint256 internal constant USDT = 1e18;
     bytes32 internal constant MATCH = keccak256("dota:8123456789");
     bytes32 internal constant OTHER_MATCH = keccak256("dota:8000000001");
 
     UpDownVault internal vault;
+    LineModule internal line;
     MockUSDT internal usdt;
 
     address internal admin = makeAddr("admin");
@@ -53,10 +60,18 @@ abstract contract Base is Test {
             silenceSeconds: 6 hours,
             dayOffsetSeconds: 8 hours,
             maxPriceX100: 500,
-            maxOvershootSeconds: 20,
-            maxEntryLag: 3,
-            keyChangeDelay: 24 hours
+            keyChangeDelay: 24 hours,
+            moduleGasLimit: 200_000
         });
+    }
+
+    function _modules() internal virtual returns (address[] memory m) {
+        m = new address[](1);
+        m[0] = address(line);
+    }
+
+    function _newVault(UpDownVault.Config memory c) internal returns (UpDownVault) {
+        return new UpDownVault(c, _modules());
     }
 
     function setUp() public virtual {
@@ -69,7 +84,8 @@ abstract contract Base is Test {
         (bobDevice, bobDeviceKey) = makeAddrAndKey("bobDevice");
         bob = address(new MockSmartAccount(bobOwner));
 
-        vault = new UpDownVault(_config());
+        line = new LineModule(120, 10);
+        vault = _newVault(_config());
 
         usdt.mint(admin, 1_000_000 * USDT);
         vm.startPrank(admin);
@@ -125,13 +141,26 @@ abstract contract Base is Test {
         vault.fill(account, device, amount);
     }
 
+    function _lead(int64 lead) internal pure returns (bytes32) {
+        return bytes32(uint256(int256(lead)));
+    }
+
     function _reading(bytes32 matchId, uint64 s, int32 clock, int64 lead)
         internal
         view
         returns (UpDownVault.SignedReading memory)
     {
-        UpDownVault.Reading memory r = UpDownVault.Reading({matchId: matchId, seq: s, clock: clock, lead: lead});
+        Reading memory r = Reading({matchId: matchId, seq: s, clock: int64(clock), data: _lead(lead)});
         return UpDownVault.SignedReading({reading: r, signature: _sign(oracleKey, vault.hashReading(r))});
+    }
+
+    /// Module 1's terms, encoded here rather than by calling the module, so building an intent makes no call.
+    function _terms(uint32 length, uint64 readingSeen, uint32 entryLag, uint32 maxLate)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encode(length, readingSeen, entryLag, maxLate);
     }
 
     function _intent(address account, uint8 side, uint256 stake, uint32 length)
@@ -140,16 +169,32 @@ abstract contract Base is Test {
     {
         return UpDownVault.CallIntent({
             account: account,
+            module: LINE,
             matchId: MATCH,
-            side: side,
+            pick: side,
             stake: stake,
-            length: length,
             minPriceX100: 101,
             maxFeeBps: 500,
-            readingSeen: seq,
+            terms: _terms(length, seq, LAG, LATE),
             nonce: ++intentNonce,
             deadline: uint64(block.timestamp + 60)
         });
+    }
+
+    /// The reading the player saw, read back out of module 1's terms.
+    function _seen(UpDownVault.CallIntent memory it) internal pure returns (uint64 seen) {
+        (, seen,,) = abi.decode(it.terms, (uint32, uint64, uint32, uint32));
+    }
+
+    function _idx(uint256 i) internal pure returns (uint256[] memory a) {
+        a = new uint256[](1);
+        a[0] = i;
+    }
+
+    function _idx(uint256 i, uint256 j) internal pure returns (uint256[] memory a) {
+        a = new uint256[](2);
+        a[0] = i;
+        a[1] = j;
     }
 
     function _item(UpDownVault.CallIntent memory it, uint256 deviceKey, uint16 price, uint16 feeBps, uint256 entry)
@@ -162,7 +207,7 @@ abstract contract Base is Test {
             signature: _sign(deviceKey, vault.hashIntent(it)),
             priceX100: price,
             feeBps: feeBps,
-            entry: entry
+            entry: _idx(entry)
         });
     }
 
@@ -186,28 +231,51 @@ abstract contract Base is Test {
         a[1] = r1;
     }
 
-    function _record(UpDownVault.OpenItem memory o, UpDownVault.Reading memory entry, uint32 epoch)
+    /// Module 1's state, packed as the module packs it.
+    function _state(int64 lead, uint64 s, int64 settleAt, uint32 maxLate) internal pure returns (bytes32) {
+        return bytes32(
+            uint256(uint64(lead)) | (uint256(s) << 64) | (uint256(uint64(settleAt)) << 128) | (uint256(maxLate) << 192)
+        );
+    }
+
+    function _record(UpDownVault.OpenItem memory o, Reading memory entry, uint32 epoch)
         internal
         pure
         returns (UpDownVault.CallRecord memory)
     {
+        (uint32 length,,, uint32 maxLate) = abi.decode(o.intent.terms, (uint32, uint64, uint32, uint32));
+        int64 lead = int64(int256(uint256(entry.data)));
         return UpDownVault.CallRecord({
             account: o.intent.account,
+            module: o.intent.module,
             matchId: o.intent.matchId,
-            side: o.intent.side,
+            pick: o.intent.pick,
             stakeUnits: uint64(o.intent.stake / CENT),
             priceX100: o.priceX100,
             feeBps: o.feeBps,
-            entryLead: entry.lead,
-            entrySeq: entry.seq,
-            settleAt: int64(entry.clock) + int64(uint64(o.intent.length)),
-            epoch: epoch
+            epoch: epoch,
+            state: _state(lead, entry.seq, entry.clock + int64(uint64(length)), maxLate)
         });
     }
 
+    /// An open call: its id and record, and module 1's state read back out of the record.
     struct Opened {
         bytes32 id;
         UpDownVault.CallRecord rec;
+        int64 entryLead;
+        uint64 entrySeq;
+        int64 settleAt;
+    }
+
+    function _opened(bytes32 id, UpDownVault.CallRecord memory rec) internal pure returns (Opened memory c) {
+        uint256 st = uint256(rec.state);
+        c = Opened({
+            id: id,
+            rec: rec,
+            entryLead: int64(uint64(st)),
+            entrySeq: uint64(st >> 64),
+            settleAt: int64(uint64(st >> 128))
+        });
     }
 
     /// Opens one call at entry clock 600 on a fresh reading with `entryLead`; returns its id and record.
@@ -226,21 +294,24 @@ abstract contract Base is Test {
         vm.prank(operator);
         vault.openCalls(_one(o), _one(entry));
         seq += 1;
-        r.id = vault.hashIntent(o.intent);
-        r.rec = _record(o, entry.reading, epoch);
+        r = _opened(vault.hashIntent(o.intent), _record(o, entry.reading, epoch));
     }
 
     /// Settles `c` on a reading pair straddling its settle time, the settle reading `lead`.
     function _settleOne(Opened memory c, int64 lead) internal {
-        _settleAt(c, lead, int32(c.rec.settleAt) - 1, int32(c.rec.settleAt));
+        _settleAt(c, lead, int32(c.settleAt) - 1, int32(c.settleAt));
+    }
+
+    function _settleItem(Opened memory c) internal pure returns (UpDownVault.SettleItem[] memory items) {
+        items = new UpDownVault.SettleItem[](1);
+        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, evidence: _idx(0, 1)});
     }
 
     function _settleAt(Opened memory c, int64 lead, int32 prevClock, int32 settleClock) internal {
-        UpDownVault.SignedReading memory p = _reading(c.rec.matchId, seq, prevClock, c.rec.entryLead);
+        UpDownVault.SignedReading memory p = _reading(c.rec.matchId, seq, prevClock, c.entryLead);
         UpDownVault.SignedReading memory q = _reading(c.rec.matchId, seq + 1, settleClock, lead);
         seq += 2;
-        UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, prev: 0, settle: 1});
+        UpDownVault.SettleItem[] memory items = _settleItem(c);
         vm.prank(operator);
         vault.settleCalls(items, _two(p, q));
     }
@@ -253,14 +324,23 @@ abstract contract Base is Test {
         pure
         returns (bool found, uint256 index, UpDownVault.Refusal why)
     {
+        (found, index, why,) = _eventWithCode(logs, topic0, id);
+    }
+
+    /// The same, with a CallRejected's module code.
+    function _eventWithCode(Vm.Log[] memory logs, bytes32 topic0, bytes32 id)
+        internal
+        pure
+        returns (bool found, uint256 index, UpDownVault.Refusal why, uint16 code)
+    {
         for (uint256 k; k < logs.length; ++k) {
             if (logs[k].topics.length > 1 && logs[k].topics[0] == topic0 && logs[k].topics[1] == id) {
                 if (topic0 == UpDownVault.CallRejected.selector) {
-                    (index, why) = abi.decode(logs[k].data, (uint256, UpDownVault.Refusal));
+                    (index, why, code) = abi.decode(logs[k].data, (uint256, UpDownVault.Refusal, uint16));
                 } else {
                     (index, why) = abi.decode(logs[k].data, (uint256, UpDownVault.Refusal));
                 }
-                return (true, index, why);
+                return (true, index, why, code);
             }
         }
     }
@@ -273,6 +353,17 @@ abstract contract Base is Test {
         uint256 index,
         UpDownVault.Refusal why
     ) internal {
+        _openExpectRejected(items, rs, index, why, 0);
+    }
+
+    /// The same, for a refusal by the module with its own `code`.
+    function _openExpectRejected(
+        UpDownVault.OpenItem[] memory items,
+        UpDownVault.SignedReading[] memory rs,
+        uint256 index,
+        UpDownVault.Refusal why,
+        uint16 code
+    ) internal {
         bytes32 id = vault.hashIntent(items[index].intent);
         address acct = items[index].intent.account;
         bytes32 storedBefore = vault.calls(id);
@@ -281,11 +372,12 @@ abstract contract Base is Test {
         vm.recordLogs();
         vm.prank(operator);
         vault.openCalls(items, rs);
-        (bool found, uint256 gotIndex, UpDownVault.Refusal gotWhy) =
-            _eventFor(vm.getRecordedLogs(), UpDownVault.CallRejected.selector, id);
+        (bool found, uint256 gotIndex, UpDownVault.Refusal gotWhy, uint16 gotCode) =
+            _eventWithCode(vm.getRecordedLogs(), UpDownVault.CallRejected.selector, id);
         assertTrue(found, "no CallRejected");
         assertEq(gotIndex, index, "index");
         assertEq(uint8(gotWhy), uint8(why), "reason");
+        assertEq(gotCode, code, "module code");
         if (items.length == 1) {
             assertEq(vault.calls(id), storedBefore, "call stored");
             assertEq(_float(acct), floatBefore, "float moved");

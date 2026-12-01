@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Vm} from "forge-std/Test.sol";
 import {Base} from "../utils/Base.sol";
 import {UpDownVault} from "../../src/UpDownVault.sol";
+import {Reading, Outcome} from "../../src/RuleModule.sol";
 import {MockUSDT} from "../utils/Mocks.sol";
 import {
     ReturnBombAccount,
@@ -93,16 +94,22 @@ contract OperatorCompromiseTest is Base {
         UpDownVault.OpenItem memory o = _item(it, aliceDeviceKey, 190, 0, 0);
         // Backdated to before what the player saw.
         _openExpectRejected(
-            _one(o), _one(_reading(MATCH, it.readingSeen - 1, 600, 0)), 0, UpDownVault.Refusal.EntryOutOfRange
+            _one(o),
+            _one(_reading(MATCH, _seen(it) - 1, 600, 0)),
+            0,
+            UpDownVault.Refusal.ModuleRefused,
+            line.ENTRY_OUT_OF_RANGE()
         );
         // Later than the allowed lag (chosen after seeing the line move).
         _openExpectRejected(
-            _one(o), _one(_reading(MATCH, it.readingSeen + 4, 600, 0)), 0, UpDownVault.Refusal.EntryOutOfRange
+            _one(o),
+            _one(_reading(MATCH, _seen(it) + 4, 600, 0)),
+            0,
+            UpDownVault.Refusal.ModuleRefused,
+            line.ENTRY_OUT_OF_RANGE()
         );
         // Another match's reading.
-        _openExpectRejected(
-            _one(o), _one(_reading(OTHER_MATCH, it.readingSeen, 600, 0)), 0, UpDownVault.Refusal.WrongMatch
-        );
+        _openExpectRejected(_one(o), _one(_reading(OTHER_MATCH, _seen(it), 600, 0)), 0, UpDownVault.Refusal.WrongMatch);
     }
 
     function test_cannotOpenTheSameIntentTwice() public {
@@ -117,37 +124,41 @@ contract OperatorCompromiseTest is Base {
     function test_cannotSettleOnAnythingButTheFirstReadingAtOrAfter() public {
         Opened memory c = _openOne(alice, aliceDeviceKey, 0, 1 * USDT, 190, 0, 0);
         UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, prev: 0, settle: 1});
+        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, evidence: _idx(0, 1)});
         // Skipping a reading to land on one that suits the house.
         _expectSettleRevert(
             items,
             _two(_reading(MATCH, seq, 629, 0), _reading(MATCH, seq + 2, 640, -9)),
-            UpDownVault.Refusal.NotConsecutive
+            UpDownVault.Refusal.NotDecided,
+            line.NOT_CONSECUTIVE()
         );
         // Settling early.
         _expectSettleRevert(
             items,
             _two(_reading(MATCH, seq, 620, 0), _reading(MATCH, seq + 1, 625, -9)),
-            UpDownVault.Refusal.NotFirstAtOrAfter
+            UpDownVault.Refusal.NotDecided,
+            line.NOT_FIRST_AT_OR_AFTER()
         );
         // A later pair, once the first at-or-after has passed.
         _expectSettleRevert(
             items,
             _two(_reading(MATCH, seq, 631, 0), _reading(MATCH, seq + 1, 632, -9)),
-            UpDownVault.Refusal.NotFirstAtOrAfter
+            UpDownVault.Refusal.NotDecided,
+            line.NOT_FIRST_AT_OR_AFTER()
         );
         // Readings from before the call opened.
         _expectSettleRevert(
             items,
-            _two(_reading(MATCH, c.rec.entrySeq - 2, 629, 0), _reading(MATCH, c.rec.entrySeq - 1, 630, -9)),
-            UpDownVault.Refusal.NotConsecutive
+            _two(_reading(MATCH, c.entrySeq - 2, 629, 0), _reading(MATCH, c.entrySeq - 1, 630, -9)),
+            UpDownVault.Refusal.NotDecided,
+            line.NOT_CONSECUTIVE()
         );
     }
 
     function test_cannotSettleWithReadingsTheOracleDidNotSign() public {
         Opened memory c = _openOne(alice, aliceDeviceKey, 0, 1 * USDT, 190, 0, 0);
         UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, prev: 0, settle: 1});
+        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, evidence: _idx(0, 1)});
         (, uint256 opKey) = makeAddrAndKey("operator");
         UpDownVault.SignedReading memory q = _reading(MATCH, seq + 1, 630, -9);
         q.signature = _sign(opKey, vault.hashReading(q.reading));
@@ -163,20 +174,20 @@ contract OperatorCompromiseTest is Base {
             UpDownVault.CallRecord memory r = c.rec;
             if (f == 0) r.account = bob;
             if (f == 1) r.matchId = OTHER_MATCH;
-            if (f == 2) r.side = 1;
+            if (f == 2) r.pick = 1;
             if (f == 3) r.stakeUnits = 1;
             if (f == 4) r.priceX100 = 101;
             if (f == 5) r.feeBps = 0;
-            if (f == 6) r.entryLead = 1;
-            if (f == 7) r.settleAt = 700;
+            if (f == 6) r.state = bytes32(uint256(r.state) ^ 1); // another entry lead
+            if (f == 7) r.module = 2;
             if (f == 8) r.epoch = 1;
             UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-            items[0] = UpDownVault.SettleItem({id: c.id, call: r, prev: 0, settle: 1});
+            items[0] = UpDownVault.SettleItem({id: c.id, call: r, evidence: _idx(0, 1)});
             _expectSettleRevert(
                 items,
                 _two(
-                    _reading(r.matchId, seq, int32(r.settleAt) - 1, 0),
-                    _reading(r.matchId, seq + 1, int32(r.settleAt), -1)
+                    _reading(r.matchId, seq, int32(c.settleAt) - 1, 0),
+                    _reading(r.matchId, seq + 1, int32(c.settleAt), -1)
                 ),
                 UpDownVault.Refusal.UnknownCall
             );
@@ -189,7 +200,7 @@ contract OperatorCompromiseTest is Base {
         UpDownVault.CallRecord memory r = c.rec;
         r.stakeUnits = 100_000;
         UpDownVault.VoidItem[] memory items = new UpDownVault.VoidItem[](1);
-        items[0] = UpDownVault.VoidItem({id: c.id, call: r, reason: 1});
+        items[0] = UpDownVault.VoidItem({id: c.id, call: r, label: "match_gone"});
         vm.prank(operator);
         vm.expectRevert(abi.encodeWithSelector(UpDownVault.VoidRefused.selector, 0, UpDownVault.Refusal.UnknownCall));
         vault.voidCalls(items);
@@ -218,8 +229,17 @@ contract OperatorCompromiseTest is Base {
         UpDownVault.SignedReading[] memory rs,
         UpDownVault.Refusal why
     ) internal {
+        _expectSettleRevert(items, rs, why, 0);
+    }
+
+    function _expectSettleRevert(
+        UpDownVault.SettleItem[] memory items,
+        UpDownVault.SignedReading[] memory rs,
+        UpDownVault.Refusal why,
+        uint16 code
+    ) internal {
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UpDownVault.SettleRefused.selector, 0, why));
+        vm.expectRevert(abi.encodeWithSelector(UpDownVault.SettleRefused.selector, 0, why, code));
         vault.settleCalls(items, rs);
     }
 }
@@ -325,8 +345,8 @@ contract UserAttackTest is Base {
         vm.prank(eve);
         vault.exit();
         UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](2);
-        items[0] = UpDownVault.SettleItem({id: e.id, call: e.rec, prev: 0, settle: 1});
-        items[1] = UpDownVault.SettleItem({id: a.id, call: a.rec, prev: 0, settle: 1});
+        items[0] = UpDownVault.SettleItem({id: e.id, call: e.rec, evidence: _idx(0, 1)});
+        items[1] = UpDownVault.SettleItem({id: a.id, call: a.rec, evidence: _idx(0, 1)});
         UpDownVault.SignedReading[] memory rs = _two(_reading(MATCH, seq, 629, 0), _reading(MATCH, seq + 1, 630, 5));
         vm.prank(operator);
         vault.settleCalls(items, rs);
@@ -399,7 +419,7 @@ contract AdminGuardianLimitsTest is Base {
         vault.pause();
         _settleOne(c, -1); // settles while paused
         UpDownVault.VoidItem[] memory v = new UpDownVault.VoidItem[](1);
-        v[0] = UpDownVault.VoidItem({id: d.id, call: d.rec, reason: 1});
+        v[0] = UpDownVault.VoidItem({id: d.id, call: d.rec, label: "match_gone"});
         vm.prank(operator);
         vault.voidCalls(v); // voids while paused
         vault.withdrawFees(); // fee sweep while paused
@@ -439,7 +459,7 @@ contract SignatureAttackTest is Base {
     }
 
     function test_permissionForOneVaultIsRefusedByAnother() public {
-        UpDownVault other = new UpDownVault(_config());
+        UpDownVault other = _newVault(_config());
         UpDownVault.Permission memory p = _permission(alice, makeAddr("phone2"), 1);
         bytes memory sig = _sign(aliceKey, vault.hashPermission(p));
         vm.prank(operator);
@@ -448,7 +468,7 @@ contract SignatureAttackTest is Base {
     }
 
     function test_intentForOneVaultIsRefusedByAnother() public {
-        UpDownVault other = new UpDownVault(_config());
+        UpDownVault other = _newVault(_config());
         // Alice authorises the same device key on the other vault, and funds it.
         UpDownVault.Permission memory p = _permission(alice, aliceDevice, 1);
         bytes memory psig = _sign(aliceKey, other.hashPermission(p));
@@ -469,7 +489,7 @@ contract SignatureAttackTest is Base {
         vm.expectRevert(abi.encodeWithSelector(UpDownVault.BadReading.selector, 0));
         other.openCalls(_one(o), _one(r));
         // With a reading signed for the other vault, the intent itself still does not verify there.
-        UpDownVault.Reading memory rr = r.reading;
+        Reading memory rr = r.reading;
         r.signature = _sign(oracleKey, other.hashReading(rr));
         vm.recordLogs();
         vm.prank(operator);
@@ -493,7 +513,7 @@ contract SignatureAttackTest is Base {
     function test_noMessageCanStandInForAnother() public {
         // The device key signs a reading-shaped digest; used as an intent it recovers someone else.
         UpDownVault.CallIntent memory it = _intent(alice, 0, 1 * USDT, 30);
-        UpDownVault.Reading memory fake = UpDownVault.Reading({matchId: MATCH, seq: 1, clock: 1, lead: 1});
+        Reading memory fake = Reading({matchId: MATCH, seq: 1, clock: 1, data: _lead(1)});
         UpDownVault.OpenItem memory o = _item(it, aliceDeviceKey, 190, 0, 0);
         o.signature = _sign(aliceDeviceKey, vault.hashReading(fake));
         _openExpectRejected(_one(o), _one(_reading(MATCH, seq, 600, 0)), 0, UpDownVault.Refusal.NoPermission);
@@ -580,7 +600,7 @@ contract TokenBehaviourTest is Base {
     function _vaultOn(address token) internal returns (UpDownVault v) {
         UpDownVault.Config memory c = _config();
         c.token = token;
-        v = new UpDownVault(c);
+        v = _newVault(c);
     }
 
     function test_worksWithATokenThatReturnsNothing() public {
@@ -631,7 +651,7 @@ contract ReentrancyTest is Base {
         hook = new HookToken();
         UpDownVault.Config memory c = _config();
         c.token = address(hook);
-        v = new UpDownVault(c);
+        v = _newVault(c);
         address owner;
         (owner, ownerKey) = makeAddrAndKey("reentrantOwner");
         player = new ReentrantPlayer(owner);
@@ -688,7 +708,7 @@ contract PauseMatrixTest is Base {
         _authorise(_permission(alice, makeAddr("tablet"), 1), aliceKey);
         _settleOne(a, -1);
         UpDownVault.VoidItem[] memory v = new UpDownVault.VoidItem[](1);
-        v[0] = UpDownVault.VoidItem({id: b.id, call: b.rec, reason: 1});
+        v[0] = UpDownVault.VoidItem({id: b.id, call: b.rec, label: "match_gone"});
         vm.prank(operator);
         vault.voidCalls(v);
         vm.prank(alice);
@@ -865,10 +885,10 @@ contract ConservationFuzzTest is Base {
 
         uint256 floatBefore = _float(alice);
         _settleOne(c, settleLead);
-        UpDownVault.Outcome o = vault.outcome(up ? 0 : 1, entryLead, settleLead);
-        uint256 want = o == UpDownVault.Outcome.Won ? pay : (o == UpDownVault.Outcome.Tied ? stakeCents : 0);
+        Outcome o = line.outcome(up ? 0 : 1, entryLead, settleLead);
+        uint256 want = o == Outcome.Won ? pay : (o == Outcome.Level ? stakeCents : 0);
         assertEq(_float(alice) - floatBefore, want * CENT, "user got the rule's amount");
-        assertEq(_fees(), o == UpDownVault.Outcome.Tied ? 0 : fee * CENT, "fee only on decided calls");
+        assertEq(_fees(), o == Outcome.Level ? 0 : fee * CENT, "fee only on decided calls");
         assertEq(_houseLocked(), 0);
         assertEq(_float(alice) + _openStake(alice) + _houseFree() + _houseLocked() + _fees(), total0, "conserved");
         assertEq(usdt.balanceOf(address(vault)), total0, "backed");
@@ -895,7 +915,7 @@ contract LifecycleTest is Base {
         _settleOne(b1, -1);
         _settleOne(a2, 7);
         UpDownVault.VoidItem[] memory v = new UpDownVault.VoidItem[](1);
-        v[0] = UpDownVault.VoidItem({id: b2.id, call: b2.rec, reason: 5});
+        v[0] = UpDownVault.VoidItem({id: b2.id, call: b2.rec, label: "cancelled"});
         vm.prank(operator);
         vault.voidCalls(v);
         vault.withdrawFees();

@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script, console} from "forge-std/Script.sol";
 import {UpDownVault} from "../src/UpDownVault.sol";
+import {LineModule} from "../src/modules/LineModule.sol";
 import {TestUSDT} from "./TestUSDT.sol";
 
 interface IERC20Meta {
@@ -39,14 +40,20 @@ contract DeployUpDownVault is Script {
             feeRoundsUp: false, // fee rounds down to the cent
             silenceSeconds: 6 hours, // operator silence (or a call this old) before exit opens
             dayOffsetSeconds: 8 hours, // daily loss limit day starts at midnight UTC+8
-            maxPriceX100: 500, // price ceiling, 5.00x (the engine's prices run 1.18 to 4.75)
-            maxOvershootSeconds: 20, // settle no later than 20 s past the settle time (engine late_tick)
-            maxEntryLag: 3, // entry reading at most 3 readings after the one the player saw
-            keyChangeDelay: 24 hours // wait before a new operator, oracle or guardian key takes effect
+            maxPriceX100: 1000, // price ceiling, 10.00x: covers the engine's 8.50x (Dota) and 7.91x (F1) with room for settings changes; cannot be raised later
+            keyChangeDelay: 24 hours, // wait before a new operator, oracle or guardian key, or a new module, takes effect
+            moduleGasLimit: 200_000 // gas a rule module call may use
         });
     }
 
-    function run() external returns (UpDownVault vault, address token) {
+    /// Module 1's caps on what a player may sign for: a settle reading at most 120 seconds late, an entry at most 10
+    /// readings after the one the player saw. Each game signs its own values within them (Dota 20 s, F1 3 s).
+    /// Module 1's caps: the largest a signed call may say. Dota's lateness limit is 20 s (F1's 3 s) and both take
+    /// an entry at most 3 readings after the one seen, so nothing above that can be signed even by mistake.
+    uint32 internal constant LINE_MAX_LATE = 20;
+    uint32 internal constant LINE_MAX_ENTRY_LAG = 3;
+
+    function run() external returns (UpDownVault vault, address token, LineModule line) {
         require(block.chainid == BSC_MAINNET || block.chainid == BSC_TESTNET, "not BSC mainnet (56) or testnet (97)");
 
         vm.startBroadcast();
@@ -58,11 +65,18 @@ contract DeployUpDownVault is Script {
         }
         UpDownVault.Config memory c = config(token);
         _checkBefore(c);
-        vault = new UpDownVault(c);
+        line = new LineModule(LINE_MAX_LATE, LINE_MAX_ENTRY_LAG);
+        address[] memory modules = new address[](1);
+        modules[0] = address(line);
+        vault = new UpDownVault(c, modules);
         vm.stopBroadcast();
 
         _checkAfter(vault, c);
+        (address impl, bytes32 codehash, bool open) = vault.modules(1);
+        require(impl == address(line) && codehash == address(line).codehash && open, "module 1");
+        require(line.maxLateCap() == LINE_MAX_LATE && line.maxEntryLagCap() == LINE_MAX_ENTRY_LAG, "module 1 caps");
         console.log("token          ", token);
+        console.log("LineModule (1) ", address(line));
         console.log("UpDownVault deployed at", address(vault));
     }
 
@@ -106,8 +120,7 @@ contract DeployUpDownVault is Script {
         require(v.silenceSeconds() == c.silenceSeconds, "silence");
         require(v.dayOffsetSeconds() == c.dayOffsetSeconds, "day offset");
         require(v.maxPriceX100() == c.maxPriceX100, "max price");
-        require(v.maxOvershootSeconds() == c.maxOvershootSeconds, "max overshoot");
-        require(v.maxEntryLag() == c.maxEntryLag, "max entry lag");
+        require(v.moduleGasLimit() == c.moduleGasLimit, "module gas limit");
         require(v.keyChangeDelay() == c.keyChangeDelay, "key change delay");
         (uint128 fees,, uint16 feeBps, bool paused) = v.state();
         require(fees == 0 && feeBps == 0 && !paused, "fresh state");

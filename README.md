@@ -2,13 +2,15 @@
 
 `UpDownVault`: the on-chain custody and settlement layer for Crisp's Up/Down game on BSC. It holds each user's float,
 the house pool and Crisp's fees in USDT. It takes calls signed by a user's device key and decides every payout from
-readings signed by the oracle. The rules are the engine's, restated from `crisp-updown/src/rules.rs`.
+readings signed by the oracle. The rules for each kind of bet live in a **rule module** the vault calls; module 1,
+[`LineModule`](src/modules/LineModule.sol), is today's game, restated from `crisp-updown/src/rules.rs`.
 
-First version. Built and tested locally only: nothing is deployed and no real keys exist.
+This is **v2**, with rule modules ([RULE-MODULES.md](RULE-MODULES.md)). It is built and tested locally and not
+deployed. The testnet deployment below is v1.
 
 ```bash
 forge build
-forge test                                         # everything, 203 tests
+forge test                                         # everything, 238 tests
 forge test --match-contract Gas --isolate -vv      # the gas figures below
 slither .                                          # static analysis; settings in slither.config.json
 ```
@@ -19,6 +21,9 @@ Foundry 1.0, solc 0.8.28 (`via_ir`, optimizer 10,000 runs), EVM `cancun`. `forge
 ## Deployments
 
 **BSC testnet (chain 97)**, deployed 2026-11-26. This is a test deployment for sharing, not the launch contract.
+It is **v1**: no rule modules, the v1 signed messages (EIP-712 version `1`) and A-15 not fixed (see
+[AUDIT.md](AUDIT.md)). v2 needs a fresh deploy (`./script/deploy-testnet.sh` now deploys `LineModule` and the v2
+vault with a 10.00x price ceiling).
 
 | Contract | Address and verified source on BscScan | Also on Sourcify |
 |---|---|---|
@@ -67,9 +72,9 @@ fee, so a win can always be paid. When it settles:
 |---|---|---|
 | `authorise(Permission, sig)` | operator | Signed by the account: ERC-1271 if it has code (Kernel), else plain ECDSA. Not expired. Nonce greater than the last one for that device key, so an old permission cannot be replayed. Works while paused |
 | `fill(account, deviceKey, amount)` | operator | Not paused. The device key's permission is live. Float + open stakes + amount ≤ its float cap. Pulls from the account's wallet |
-| `openCalls(items, readings)` | operator | Not paused. Every reading signed by the oracle. Per call: deadline, side, stake a whole unit, length > 0; intent signed by a live device key of the account; stake ≤ per-call maximum; price ≥ the signed minimum and within 1.01 to `maxPriceX100`; fee ≤ the ceiling and ≤ the signed maximum; entry reading on the intent's match and within `maxEntryLag` readings after the one seen; not taken before; float covers the stake; daily loss limit; the house's free pool covers its liability. A call that fails any check is rejected on its own (`CallRejected`) and the rest open |
-| `settleCalls(items, readings)` | operator | Every reading signed by the oracle. Per call: the record matches the stored hash and the account's epoch; the settle reading is the first at or after the settle time (see below); not more than `maxOvershootSeconds` late. Works while paused |
-| `voidCalls(items)` | operator | Reason code 1 to 8; the record matches and is current. Refund only. Works while paused |
+| `openCalls(items, readings)` | operator | Not paused. Every reading signed by the oracle. Per call: deadline, stake a whole unit; intent signed by a live device key of the account; stake ≤ per-call maximum; price ≥ the signed minimum and within 1.01 to `maxPriceX100`; fee ≤ the ceiling and ≤ the signed maximum; not taken before; float covers the stake; daily loss limit; the house's free pool covers its liability; the intent's module is registered, open and unchanged; its entry readings are on the intent's match; then the module accepts the pick, the terms and the entry readings (for module 1: side 0 or 1, length > 0, lateness and entry lag within the module's caps, one entry reading within the entry lag after the one seen). A call that fails any check is rejected on its own (`CallRejected`, with the module's code if it refused) and the rest open |
+| `settleCalls(items, readings)` | operator | Every reading signed by the oracle. Per call: the record matches the stored hash and the account's epoch; the evidence readings are on the call's match; the call's module decides it (for module 1: the first reading at or after the settle time, see below; a void with label `late_tick` if that reading is later than the signed lateness). Works while paused |
+| `voidCalls(items)` | operator | A non-zero `bytes32` label (the engine's void reason); the record matches and is current. Refund only. Works while paused |
 | `recall(account, amount)` | operator or the account | Free float only (never open stake), sent to `account`. `type(uint256).max` means all. Works while paused |
 | `exit()` | the account | The operator has been silent for `silenceSeconds`, **or** the caller's newest open call is that old. Cancels every open call (stake returned, house lock released), sends the whole float to the caller. Works while paused |
 | `revoke(deviceKey)` | the account | Removes one of its own device keys. Calls already opened stand |
@@ -84,31 +89,54 @@ fee, so a win can always be paid. When it settles:
 | `proposeKey(role, key)` | admin | Proposes a new operator, oracle or guardian key. Not zero; the operator and oracle must differ. Announced with `KeyChangeProposed` and the earliest time it can take effect (`keyChangeDelay` from now). A new proposal for the role restarts the delay |
 | `executeKey(role)` | admin | Puts the proposed key in place once the delay has passed (rechecks that operator and oracle differ) |
 | `cancelKey(role)` | admin | Withdraws a proposal before it takes effect |
+| `proposeModule(id, impl)` | admin | An id never used before, a contract with code. Its code hash is pinned. Announced with `ModuleProposed` and the earliest time it can be added (`keyChangeDelay` from now) |
+| `addModule(id)`, `cancelModule(id)` | admin | Adds it once the delay has passed (rechecks the code hash), or withdraws the proposal |
+| `closeModule(id)` | admin or guardian | Stops the module taking new calls at once. Its open calls still settle, void and exit |
+| `reopenModule(id)` | admin | Reopens a closed module at once, like `unpause` (its code is checked again). The guardian can close but never reopen |
 
 **How batches fail.** In `openCalls` each call stands alone: one that fails a check emits
 `CallRejected(id, account, index, reason)`, takes nothing, and the rest open. The engine returns that stake as
 `chain_rejected`, as the plan describes. In `settleCalls` and `voidCalls`, a call that is already final (a retried
 batch) or belongs to an epoch its account has exited is passed over with `CallSkipped(id, index, reason)`. Anything
-else there means the operator sent wrong data (a forged record, readings that do not prove the settle time, a bad
-reason code), so it reverts the whole batch with `SettleRefused(index, reason)` or `VoidRefused(index, reason)`. A
+else there means the operator sent wrong data (a forged record, evidence the module does not accept, an empty void
+label), so it reverts the whole batch with `SettleRefused(index, reason, code)` or `VoidRefused(index, reason)`. A
 reading the oracle did not sign reverts any batch with `BadReading(index)`. This came out of the audit; see
 [AUDIT.md](AUDIT.md).
 
-The rules are public pure functions on the contract (`outcome`, `payout`, `returned`, `liability`, `feeOf`), and
-settlement uses them, so the parity tests check the code that moves money.
+The money rules are public pure functions on the vault (`payout`, `returned`, `liability`, `feeOf`), and module 1's
+rule is `LineModule.outcome`. Settlement uses them, so the parity tests check the code that moves money.
+
+## Rule modules
+
+A module is a contract with two view functions, called with `staticcall` and at most `moduleGasLimit` gas:
+
+- `open(matchId, pick, terms, entryReadings)` returns the state to keep for the call, or a refusal code.
+- `decide(matchId, pick, state, evidenceReadings)` returns Won, Lost, Level or Void (with a `bytes32` label), or a
+  refusal code.
+
+The vault keeps the money, accounts, limits, signatures and the registry. A new kind of bet is a new module, added
+by the admin after `keyChangeDelay`, and applies only to calls whose signed intent names its id. Module ids are never
+reused. The design and its reasoning are in [RULE-MODULES.md](RULE-MODULES.md).
 
 ## Signed messages
 
-EIP-712, domain `UpDownVault` / `1` / chain id / vault address. The domain is rebuilt if the chain id changes.
+EIP-712, domain `UpDownVault` / `2` / chain id / vault address. The domain is rebuilt if the chain id changes.
 
 ```
 Permission(address account,address deviceKey,uint256 floatCap,uint256 perCallMax,uint256 dailyLossLimit,uint64 validUntil,uint64 nonce)
-CallIntent(address account,bytes32 matchId,uint8 side,uint256 stake,uint32 length,uint16 minPriceX100,uint16 maxFeeBps,uint64 readingSeen,uint256 nonce,uint64 deadline)
-Reading(bytes32 matchId,uint64 seq,int32 clock,int64 lead)
+CallIntent(address account,uint32 module,bytes32 matchId,uint8 pick,uint256 stake,uint16 minPriceX100,uint16 maxFeeBps,bytes terms,uint256 nonce,uint64 deadline)
+Reading(bytes32 matchId,uint64 seq,int64 clock,bytes32 data)
 ```
 
-- `side` 0 is Up, 1 is Down. `stake`, `floatCap`, `perCallMax` and `dailyLossLimit` are token base units.
-  `readingSeen` is the sequence number of the reading the player was shown. `maxFeeBps` is the user's fee limit.
+- `stake`, `floatCap`, `perCallMax` and `dailyLossLimit` are token base units. `maxFeeBps` is the user's fee limit.
+- `module`, `pick` and `terms` belong to the module. For module 1, `pick` 0 is Up and 1 is Down, and `terms` is
+  `abi.encode(uint32 length, uint64 readingSeen, uint32 entryLag, uint32 maxLate)`: the call's length in seconds, the
+  sequence number of the reading the player was shown, how many readings later the entry may be, and how late in
+  seconds the settle reading may be before the call is void. Each game sets its own (F1 3 s, Dota 20 s).
+- A reading's `data` belongs to the module. For module 1 it is `abi.encode(int64 lead)`.
+- **Outcome codes changed from v1.** `CallSettled.outcome` is 1 Won, 2 Lost, 3 Level. 0 (`NotYet`) and 4 (`Void`)
+  are never emitted there: a void emits `CallVoided`. The v1 testnet vault used 0 Won, 1 Lost, 2 Tied, so anything
+  decoding events must use the v2 ABI.
 - **A call's id is the digest of its intent.** The vault takes a digest once and keeps it marked after settling, so
   an intent cannot be replayed. The nonce makes otherwise identical intents distinct. The engine's `requestId`
   maps to it naturally.
@@ -116,15 +144,15 @@ Reading(bytes32 matchId,uint64 seq,int32 clock,int64 lead)
 - `test/Eip712.t.sol` checks all three digests against signatures made by `cast wallet sign --data` (alloy's
   EIP-712, a separate implementation) from the JSON in `test/fixtures/`.
 
-## Proving the settle reading is the first at or after the settle time
+## Proving the settle reading is the first at or after the settle time (module 1)
 
 `settleAt` = the entry reading's clock + the call's length. A settle names two oracle readings of the call's match:
 
 1. `settle.seq == prev.seq + 1`: consecutive sequence numbers, so no reading lies between them;
 2. `prev.clock < settleAt <= settle.clock`: `prev` is before the settle time and `settle` is at or after it;
 3. `prev.seq >= entrySeq`: both come after the call opened (`prev` may be the entry reading itself);
-4. `settle.clock − settleAt <= maxOvershootSeconds`: otherwise the engine voids the call (`late_tick`), and so must
-   the operator.
+4. If `settle.clock − settleAt` is more than the call's signed `maxLate`, the module returns a void labelled
+   `late_tick`, as the engine does. The proof is the same pair, so a late void needs no trust in the operator.
 
 This rests on the oracle signing one reading per sequence number per match. The plan's anchored roots make a second,
 conflicting reading for the same number publicly detectable, but the vault does not check them. Readings verified
@@ -139,8 +167,10 @@ says they are.
 
 Counted per account per day, in units: stakes lost (full stake, fee included) less profit on wins, with level
 results and voids counting nothing. A new call is refused if today's loss so far + every open stake + the new stake
-would pass the limit of the permission that signed it. Open stakes therefore count as already lost, so the limit holds
-even if every open call loses. The day is `(block.timestamp + dayOffsetSeconds) / 1 day`.
+would pass the limit of the permission that signed it. A day in profit counts as 0 here, so open stakes alone never
+pass the limit, and a call opened before midnight cannot push the next day past it (A-15 in [AUDIT.md](AUDIT.md)).
+Open stakes count as already lost, so the limit holds even if every open call loses. The day is
+`(block.timestamp + dayOffsetSeconds) / 1 day`.
 
 ## Parameters for the owner to set
 
@@ -154,12 +184,14 @@ values shown.
 | `unit`: the rounding unit for stake, fee and payout | constructor | `1e16` (one cent) | The plan's "cents". With a smaller unit, open stakes per account cap at 2^48 units |
 | `silenceSeconds`: operator silence before `exit` | constructor | 6 hours | Also how old a user's newest open call must be to exit while the operator is otherwise active |
 | `dayOffsetSeconds`: day boundary for the daily loss limit | constructor | 28,800 (midnight UTC+8) | 0 is midnight UTC. The engine's PnL day is Asia/Kuala_Lumpur |
-| `maxPriceX100`: price ceiling | constructor | 500 | The engine's prices run 1.18 to 4.75 at an even price of 1.90 |
-| `maxOvershootSeconds` | constructor | 20 | The engine's `UPDOWN_MAX_OVERSHOOT` default. Not in the brief's list; see Departures |
-| `maxEntryLag`: readings between the one seen and the entry | constructor | 3 | Not in the brief's list; see Departures |
+| `maxPriceX100`: price ceiling | constructor | 500 | The deploy script now uses 1000 (10.00x). The engine quotes up to 8.50x on Dota and 7.91x on F1, and its settings allow more, so 5.00x (the testnet sharing deploy) refuses underdog prices |
+| `moduleGasLimit`: gas each module call gets | constructor | 200,000 | Module 1 uses about 2,300. At least 50,000. Fixed at deploy |
+| Initial modules | constructor | `LineModule(20, 3)` as id 1 in the deploy script (tests use `LineModule(120, 10)`) | Registered at deploy without the delay; later ones go through `proposeModule` |
+| Module 1 caps: `maxLateCap`, `maxEntryLagCap` | `LineModule` constructor | 20 s, 3 readings (deploy) | The most a signed `maxLate` and `entryLag` may say: the engine's own largest settings (Dota 20 s, F1 3 s; 3 readings), so even a signer mistake cannot sign looser timing. The signer still sets each game's own value |
+| Per-call timing: length, `maxLate`, `entryLag` | signed in each call's terms | 30 s, 20 s, 3 | Set by the engine per game, signed by the device key. Not in the brief's list; see Departures |
 | `keyChangeDelay`: wait before a new operator, oracle or guardian key takes effect | constructor | 24 hours | **Chosen: 24 hours.** Must be above 0 and is fixed at deploy. It is users' warning time against a bad admin installing its own keys, and also how long Up/Down stays paused while a stolen key is swapped. Consider 48 hours once the house pool and floats are large; not below about 12 hours |
 | `admin`, `operator`, `oracle`, `guardian`, `feeRecipient` | constructor | test addresses | The operator and oracle must differ. Operator, oracle and guardian change by `proposeKey` after the delay; the admin by its two-step handover; the fee recipient by `setFeeRecipient` |
-| Void reason codes | constants | 1 to 8 | `MATCH_GONE` 1, `CLOCK_STOPPED` 2, `CLOCK_REWOUND` 3, `LATE_TICK` 4, `CANCELLED` 5, `NOT_RACING` 6, `LAPPED` 7, `FEED_STALE` 8, from the engine's `void_reason` values. `chain_rejected` is not a void: a call rejected on chain never opened there |
+| Void labels | free `bytes32` | `"match_gone"`, `"late_tick"`… | The engine's `void_reason` string, as `bytes32`. Any non-zero label is accepted, so new games bring their own without a contract change. `chain_rejected` is not a void: a call rejected on chain never opened there |
 | `MIN_PRICE_X100` | constant | 101 | A price must pay more than the stake |
 
 The fee ceiling (`setFeeBps`) starts at 0 on deploy, so no call can carry a fee until the admin sets it.
@@ -170,31 +202,32 @@ Measured with `forge test --match-contract Gas --isolate -vv`, which runs each v
 with cold storage, as on chain. Figures are **whole-transaction gas**, including the 21,000 base and calldata. Each
 player has one open call (the engine's rule), so every call in a batch touches a different, cold account. "Returning"
 means the player has had a call before. A player's first settle writes their daily-loss slot for the first time, which
-costs about 17,000 more, once.
+costs about 17,000 more, once. All calls are module 1.
 
-| | Batch of 1 | Per call, batch of 10 | Per call, batch of 50 | Each extra call (10 → 50) | Plan's estimate |
+| | Batch of 1 | Per call, batch of 10 | Per call, batch of 50 | Each extra call (10 → 50) | v1, each extra call |
 |---|---|---|---|---|---|
-| Open | 94,797 | 56,371 | 53,084 | **52,263** | 35,000 to 50,000 |
-| Settle, calls sharing one reading pair | 81,022 | 32,509 | 28,215 | **27,142** | 25,000 to 35,000 |
-| Settle, each call with its own reading pair | | 45,670 | 42,613 | 41,849 | |
-| Settle, player's first ever | | 49,719 | 45,419 | 44,345 | |
+| Open | 110,408 | 63,543 | 59,783 | **58,843** | 52,263 |
+| Settle, calls sharing one reading pair | 93,565 | 38,360 | 33,634 | **32,453** | 27,142 |
+| Settle, each call with its own reading pair | | 51,459 | 48,083 | 47,240 | 41,849 |
+| Settle, player's first ever | | 55,380 | 50,660 | 49,481 | 44,345 |
 
-Reading the operator and oracle keys from storage (so they can be rotated) adds about 4,200 gas per batch, not per
-call. Calldata is about 4,200 gas of each open and 2,900 of each shared-reading settle (7,900 with its own readings). Open
-execution alone is therefore about 48,000 per call. Its largest single cost is the new storage slot recording the call
-(22,100), followed by two ECDSA recoveries (the device key, plus the oracle's once per batch) and the event.
+Modules cost about 6,600 gas more per open and 5,300 more per settle than v1. That covers the module call
+(`staticcall`, about 2,300 inside the module), the code-hash check, the longer intent (module id and terms) and the
+module's state in the call record. The plan's estimate was 35,000 to 50,000 per open and 25,000 to 35,000 per
+settle. Open execution's largest single cost is still the new storage slot recording the call (22,100), followed by
+two ECDSA recoveries (the device key, plus the oracle's once per batch) and the event.
 
-At the plan's price (about $0.003 per 100k gas), a call opened and settled in a batch of 50 costs about
-$0.0024.
+At the plan's price (about $0.003 per 100k gas), a call opened and settled in a batch of 50 costs about $0.0028.
 
 ## Tests
 
 | Suite | What it covers | Result |
 |---|---|---|
-| `test/UpDownVault.t.sol` | Every function, and every revert or rejection: each custom error and each `Refusal` reason, with its index in the batch | 109 pass |
+| `test/UpDownVault.t.sol` | Every function, and every revert or rejection: each custom error and each `Refusal` reason, with its index in the batch | 110 pass |
+| `test/Modules.t.sol` | The registry (delay, cancel, close by admin or guardian, reopen, ids never reused, code hash pinned); a second module running beside module 1 without touching its calls; 11 hostile modules (reverting, gas-burning, short or out-of-range answers, state-writing, Void without a label, never deciding); `LineModule` directly, with fuzzed encoding round trips; per-game timing (F1 3 s against Dota 20 s lateness) | 34 pass |
 | `test/RuleParity.t.sol` | Every outcome case of `up_and_down_and_tie`, the payout cases and the 1..2000 loop of `payout_rounds_down_and_never_mints`, and the due-time cases of `settling_waits_then_settles_then_gives_up`. Each is run against the pure functions and end to end (open, settle, money moved = `returned`). The outcome and payout rules are also fuzzed, 1,000 runs each, against an independent restatement | 7 pass |
-| `test/invariant/` | A handler drives random sequences of every state-changing function plus attacks: an outsider recalling someone else's float, the admin withdrawing locked money, the operator settling a forged record, resending an open or a settle that already landed, and a player emptying their float just before a batch with someone else's call. Invariants: the vault's USDT equals floats + open stakes + house (free and locked) + fees, exactly, apart from tokens sent to it directly; every token the vault ever sent went to its owner by recall or exit, to the admin's chosen address from the free pool, or to the fee recipient, and to nobody else; floats, open stakes, liabilities and fees match a shadow ledger computed from the engine's rules; locked house money equals the liability of every open call; no account's loss today plus open stakes ever passes its daily limit; no attack succeeded | 5 pass, plus a check that the handler really reaches the daily limit; 256 runs × 100 calls by default, and 2,000 runs × 150 calls (300,000 calls per invariant) in the audit |
-| `test/Eip712.t.sol` | Digests against `cast`-signed fixtures | 4 pass |
+| `test/invariant/` | A handler drives random sequences of every state-changing function, across module 1 and a toy second module that returns every outcome including void, plus attacks: an outsider recalling someone else's float, the admin withdrawing locked money, the operator settling a forged record (including one switched to another module), resending an open or a settle that already landed, and a player emptying their float just before a batch with someone else's call. Invariants: the vault's USDT equals floats + open stakes + house (free and locked) + fees, exactly, apart from tokens sent to it directly; every token the vault ever sent went to its owner by recall or exit, to the admin's chosen address from the free pool, or to the fee recipient, and to nobody else; floats, open stakes, liabilities and fees match a shadow ledger computed from the engine's rules; locked house money equals the liability of every open call; no account's loss today plus open stakes ever passes its daily limit; no attack succeeded | 5 pass, plus a check that the handler really reaches the daily limit; 256 runs × 100 calls by default, and 2,000 runs × 150 calls (300,000 calls per invariant) in the audit and again on v2 |
+| `test/Eip712.t.sol` | v2 digests against `cast`-signed fixtures | 4 pass |
 | `test/Gas.t.sol` | The gas table | 7 pass |
 | `test/KeyRotation.t.sol` | Replacing the operator, oracle and guardian: the delay to the second, cancel, a new proposal restarting the delay, each role handing over (including calls opened under the old key), operator and oracle kept apart, admin only (fuzzed) | 17 pass |
 | `test/audit/Audit.t.sol` | The audit's attack and edge-case tests, by role; see [AUDIT.md](AUDIT.md) | 53 pass |
@@ -218,9 +251,11 @@ digest. Real Kernel 0.3.1 is not exercised (no mainnet or fork calls were allowe
 5. **"Locks its full possible payout from the house pool"** is read as: the house locks the payout less the stake at
    risk (its liability), and the user's stake is locked from the float. Together they are the full payout plus the
    fee. Locking the whole payout from the house as well would lock the stake twice.
-6. **`maxOvershootSeconds` and `maxEntryLag` are new parameters.** The brief does not name them. Without the
-   overshoot limit, the operator could settle calls the engine voids (`late_tick`). Without the entry lag, an operator
-   who has seen later readings could choose a later entry reading against the player.
+6. **Each call signs its own lateness limit and entry lag** (in v1 these were vault-wide `maxOvershootSeconds` and
+   `maxEntryLag`). The brief does not name them. Without the lateness limit, the operator could settle calls the
+   engine voids (`late_tick`). Without the entry lag, an operator who has seen later readings could choose a later
+   entry reading against the player. In v2 they are in the signed terms, so F1 and Dota can differ, within module 1's
+   caps.
 7. **The daily loss limit nets wins against losses** and counts open stakes as already lost. The plan says only that
    a lost call counts its full stake. It is tracked per account but bounded by the signing permission's limit, so
    several devices do not multiply it.
@@ -235,6 +270,8 @@ digest. Real Kernel 0.3.1 is not exercised (no mainnet or fork calls were allowe
     request; not in the brief). The admin proposes a key; it can take effect only `keyChangeDelay` later, and the
     proposal is announced on chain, so a change cannot be slipped in unnoticed. Until then the old key keeps its
     powers. What a stolen operator key can do in that window is limited (see AUDIT.md, A-06).
+12. **Rule modules (v2; not in the brief).** The bet's rules moved out of the vault into modules, so new games and
+    new void reasons need no new vault. See [RULE-MODULES.md](RULE-MODULES.md).
 
 ## Not verified, and not built
 
@@ -246,4 +283,7 @@ digest. Real Kernel 0.3.1 is not exercised (no mainnet or fork calls were allowe
   Predict accounts already are.
 - **Fee-on-transfer tokens** are not handled. BSC USDT takes none.
 - **The oracle's anchored reading roots** are not built here.
-- **No audit.**
+- **No independent audit.** The internal audit ([AUDIT.md](AUDIT.md)) reviewed v1 line by line. v2's module code
+  is tested but has not had that second review.
+- **Contract size.** The v2 vault is 23,657 bytes, 919 under the 24,576-byte limit. A further feature will likely
+  need code moved out (into a library or module) or fewer optimizer runs.

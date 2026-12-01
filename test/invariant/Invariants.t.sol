@@ -4,6 +4,8 @@ pragma solidity 0.8.28;
 import {Test, console} from "forge-std/Test.sol";
 import {UpDownVault} from "../../src/UpDownVault.sol";
 import {MockUSDT} from "../utils/Mocks.sol";
+import {LineModule} from "../../src/modules/LineModule.sol";
+import {ToyModule} from "../utils/ModuleMocks.sol";
 import {Handler} from "./Handler.sol";
 
 contract InvariantsTest is Test {
@@ -33,10 +35,10 @@ contract InvariantsTest is Test {
                 silenceSeconds: 6 hours,
                 dayOffsetSeconds: 8 hours,
                 maxPriceX100: 500,
-                maxOvershootSeconds: 20,
-                maxEntryLag: 3,
-                keyChangeDelay: 24 hours
-            })
+                keyChangeDelay: 24 hours,
+                moduleGasLimit: 200_000
+            }),
+            _modules()
         );
         handler = new Handler(vault, usdt, admin, operator, guardian, feeRecipient, oracleKey);
 
@@ -48,6 +50,13 @@ contract InvariantsTest is Test {
         vm.stopPrank();
 
         targetContract(address(handler));
+    }
+
+    /// Module 1, the line game, and module 2, a toy that answers whatever its evidence says.
+    function _modules() internal returns (address[] memory m) {
+        m = new address[](2);
+        m[0] = address(new LineModule(120, 10));
+        m[1] = address(new ToyModule());
     }
 
     function _sums() internal view returns (uint256 floats, uint256 open, uint256 liab) {
@@ -124,18 +133,20 @@ contract InvariantsTest is Test {
     /// invariant would pass without ever being tested.
     function test_handlerHitsTheDailyLimit() public {
         for (uint256 k; k < 4; ++k) {
-            handler.open(0, true, 99_999, 190, 0, 0, false); // about 1,000 USDT each against a 1,500 limit
+            handler.open(0, 0, 99_999, 190, 0, 0, 0); // about 1,000 USDT each against a 1,500 limit
         }
         assertEq(handler.calls("open"), 1);
         assertEq(handler.calls("openRejected"), 3);
     }
 
     function afterInvariant() external view {
-        string[20] memory names = [
+        string[22] memory names = [
             "fill",
             "open",
+            "openToy",
             "openRejected",
             "settle",
+            "settleVoid",
             "void",
             "recall",
             "exit",

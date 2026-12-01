@@ -120,7 +120,7 @@ contract KeyRotationTest is Base {
         // Readings from the old oracle are no longer accepted.
         UpDownVault.SignedReading[] memory rs = _two(_reading(MATCH, seq, 629, 0), _reading(MATCH, seq + 1, 630, 9));
         UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, prev: 0, settle: 1});
+        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, evidence: _idx(0, 1)});
         vm.prank(operator);
         vm.expectRevert(abi.encodeWithSelector(UpDownVault.BadReading.selector, 0));
         vault.settleCalls(items, rs);
@@ -239,11 +239,11 @@ contract KeyRotationTest is Base {
         UpDownVault.Config memory c = _config();
         c.keyChangeDelay = 0;
         vm.expectRevert(UpDownVault.BadConfig.selector);
-        new UpDownVault(c);
+        _newVault(c);
         c = _config();
         c.oracle = c.operator;
         vm.expectRevert(UpDownVault.RolesMustDiffer.selector);
-        new UpDownVault(c);
+        _newVault(c);
     }
 
     function testFuzz_nobodyButTheAdminRotates(address who, uint8 roleSeed, address key) public {

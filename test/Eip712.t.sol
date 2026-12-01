@@ -3,6 +3,8 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {UpDownVault} from "../src/UpDownVault.sol";
+import {Reading} from "../src/RuleModule.sol";
+import {LineModule} from "../src/modules/LineModule.sol";
 import {MockUSDT} from "./utils/Mocks.sol";
 
 /// @notice Checks the vault's EIP-712 digests against an independent implementation: the signatures below were
@@ -15,6 +17,8 @@ contract Eip712Test is Test {
     function setUp() public {
         vm.chainId(97);
         MockUSDT usdt = new MockUSDT();
+        address[] memory modules = new address[](1);
+        modules[0] = address(new LineModule(120, 10));
         vault = new UpDownVault(
             UpDownVault.Config({
                 token: address(usdt),
@@ -28,14 +32,15 @@ contract Eip712Test is Test {
                 feeRoundsUp: false,
                 silenceSeconds: 6 hours,
                 dayOffsetSeconds: 8 hours,
-                maxPriceX100: 500,
-                maxOvershootSeconds: 20,
-                maxEntryLag: 3,
-                keyChangeDelay: 24 hours
-            })
+                maxPriceX100: 1000,
+                keyChangeDelay: 24 hours,
+                moduleGasLimit: 200_000
+            }),
+            modules
         );
     }
 
+    address constant VAULT = 0xF62849F9A0B5Bf2913b396098F7c7019b51A820a;
     bytes32 constant MATCH_ID = 0x5aa1b6b3d1c4a1d1c37e2b0f1a7e4b9c2d5e8f0a1b2c3d4e5f60718293a4b5c6;
 
     function _recover(bytes32 digest, bytes memory sig) internal pure returns (address) {
@@ -51,7 +56,7 @@ contract Eip712Test is Test {
     }
 
     function test_deployedWhereFixturesExpect() public view {
-        assertEq(address(vault), 0x2e234DAe75C793f67A35089C9d99245E1C58470b, "fixtures' verifyingContract moved");
+        assertEq(address(vault), VAULT, "fixtures' verifyingContract moved");
     }
 
     function test_permissionMatchesCast() public {
@@ -65,7 +70,7 @@ contract Eip712Test is Test {
             nonce: 7
         });
         bytes memory sig =
-            hex"3c99416595ca0b90d355da0f2ecd7520ce940f4a51545d397d21f0e917544b9208f2119493db39839ba7a940cd556774b1ea834aa4d94a8f7160c9b3a86805951c";
+            hex"73483420acc557b86619eebf97cbe06238d072cf28f5666e4b274d2ba71736d65f617e1cbfd2e855efcfb084bb593a9f423e9804d3ef8bdece553ca5fe8052031c";
         assertEq(_recover(vault.hashPermission(p), sig), ANVIL0);
         // And the vault itself accepts it as the account's own (ECDSA) signature.
         vm.warp(1_795_000_000);
@@ -76,25 +81,26 @@ contract Eip712Test is Test {
     function test_intentMatchesCast() public view {
         UpDownVault.CallIntent memory i = UpDownVault.CallIntent({
             account: 0x1111111111111111111111111111111111111111,
+            module: 1,
             matchId: MATCH_ID,
-            side: 1,
+            pick: 1,
             stake: 2.5e18,
-            length: 30,
             minPriceX100: 182,
             maxFeeBps: 100,
-            readingSeen: 48_211,
+            terms: abi.encode(uint32(15), uint64(48_211), uint32(3), uint32(3)), // F1: 15 s, entry lag 3, 3 s late
             nonce: 90_210,
             deadline: 1_795_000_060
         });
         bytes memory sig =
-            hex"57fe1cef9a6c7f1966db566bd6a7fa4f78162105a9aa27c99344805653ae79aa033481757b5db61a1bf47d836506dc0c8787018d8720739f13690876394dd8bf1b";
+            hex"a83e22c0bd47cde29f605f076e2767ce2be144884d7cd45c9f31a5019295da26677a78cff489d201e455dec8ccb13a683dc6be43a1c4aefe5a13a4238497a7541b";
         assertEq(_recover(vault.hashIntent(i), sig), ANVIL0);
     }
 
     function test_readingMatchesCast() public view {
-        UpDownVault.Reading memory r = UpDownVault.Reading({matchId: MATCH_ID, seq: 48_212, clock: -17, lead: -12_345});
+        Reading memory r =
+            Reading({matchId: MATCH_ID, seq: 48_212, clock: -17, data: bytes32(uint256(int256(int64(-12_345))))});
         bytes memory sig =
-            hex"2b75c029402c6a4bc6b0705975de894267241e2ace405c95be3592e4798e35432f33332bf02c190770fd315bea0a970b70098659b8a0eaab89ae135eeb67fa981b";
+            hex"19797364f4069812bf55c6799ed3203f0dd70e5b7611d17df0d658983781553b33970daaf56f88058d0e7897cc0983e690ff492277dcdfa54562bc8f44be92101c";
         assertEq(_recover(vault.hashReading(r), sig), ANVIL0);
     }
 }

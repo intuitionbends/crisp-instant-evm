@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity 0.8.28;
 
+import {Reading, Outcome, IRuleModule} from "./RuleModule.sol";
+
 interface IERC20 {
     function transfer(address to, uint256 amount) external returns (bool);
     function transferFrom(address from, address to, uint256 amount) external returns (bool);
@@ -12,10 +14,12 @@ interface IERC1271 {
 }
 
 /// @title UpDownVault
-/// @notice Custody and settlement for Crisp's Up/Down game on BSC. It holds three separate balances in one token
+/// @notice Custody and settlement for Crisp's Up/Down games on BSC. It holds three separate balances in one token
 ///         (BSC USDT): each user's float, the house pool (free and locked), and accrued fees. The operator posts
-///         opens and settles in batches; the contract decides every payout from readings signed by the oracle and
-///         call intents signed by the user's device keys. There is no upgrade path.
+///         opens and settles in batches; every payout follows from readings signed by the oracle and call intents
+///         signed by the user's device keys. The vault knows no game: a rule module named in each intent says
+///         whether a call may open and how it came out, and the vault does all the arithmetic. Modules are added
+///         behind the key-change delay and are never replaced. There is no upgrade path.
 /// @dev    Amounts in signed messages and in storage are token base units (wei), except where a name ends in
 ///         `Units`: a call's stake, fee, payout and liability are counted in whole `unit`s (one cent of 18-decimal
 ///         USDT by default), which is where the engine's "rounded down to a whole coin" lands on-chain.
@@ -34,29 +38,21 @@ contract UpDownVault {
         uint64 nonce;
     }
 
-    /// @notice A call intent, signed by a device key. `side` is 0 for Up, 1 for Down. `stake` is token base units
-    ///         and must be a whole number of `unit`s. `length` is seconds of the match clock. `readingSeen` is the
-    ///         sequence number of the reading the player was looking at. `maxFeeBps` is the most the player agreed
-    ///         to be charged. The EIP-712 digest of the intent is the call's id, so the vault takes it once.
+    /// @notice A call intent, signed by a device key. `module` is the rule the player accepts; `pick` and `terms`
+    ///         mean what that module says (module 1: 0 Up, 1 Down; terms its timing). `stake` is token base units
+    ///         and must be a whole number of `unit`s. `maxFeeBps` is the most the player agreed to be charged. The
+    ///         EIP-712 digest of the intent is the call's id, so the vault takes it once.
     struct CallIntent {
         address account;
+        uint32 module;
         bytes32 matchId;
-        uint8 side;
+        uint8 pick;
         uint256 stake;
-        uint32 length;
         uint16 minPriceX100;
         uint16 maxFeeBps;
-        uint64 readingSeen;
+        bytes terms;
         uint256 nonce;
         uint64 deadline;
-    }
-
-    /// @notice A reading of the line, signed by the oracle. `lead` is team A's measure less team B's.
-    struct Reading {
-        bytes32 matchId;
-        uint64 seq;
-        int32 clock;
-        int64 lead;
     }
 
     struct SignedReading {
@@ -65,78 +61,89 @@ contract UpDownVault {
     }
 
     /// @notice One call in an `openCalls` batch. `priceX100` and `feeBps` are the operator's for this call;
-    ///         `entry` indexes the batch's readings.
+    ///         `entry` indexes the batch's readings the call's module opens it on.
     struct OpenItem {
         CallIntent intent;
         bytes signature;
         uint16 priceX100;
         uint16 feeBps;
-        uint256 entry;
+        uint256[] entry;
     }
 
     /// @notice What the vault keeps of an open call. Only its hash is stored; settle and void hand it back.
+    ///         `state` is what the call's module returned when it opened, for it to decide the call later.
     struct CallRecord {
         address account;
+        uint32 module;
         bytes32 matchId;
-        uint8 side;
+        uint8 pick;
         uint64 stakeUnits;
         uint16 priceX100;
         uint16 feeBps;
-        int64 entryLead;
-        uint64 entrySeq;
-        int64 settleAt;
         uint32 epoch;
+        bytes32 state;
     }
 
-    /// @notice One call in a `settleCalls` batch: `prev` and `settle` index the batch's readings and must be
-    ///         consecutive readings of the call's match that straddle its settle time.
+    /// @notice One call in a `settleCalls` batch: `evidence` indexes the batch's readings the call's module
+    ///         decides it on.
     struct SettleItem {
         bytes32 id;
         CallRecord call;
-        uint256 prev;
-        uint256 settle;
+        uint256[] evidence;
     }
 
+    /// @notice One call in a `voidCalls` batch. `label` is any non-zero tag for why (`"match_gone"`, `"pit_after"`);
+    ///         every void returns the whole stake, so the label is only a record.
     struct VoidItem {
         bytes32 id;
         CallRecord call;
-        uint8 reason;
+        bytes32 label;
     }
 
-    enum Outcome {
-        Won,
-        Lost,
-        Tied
+    /// @notice A rule module as registered: its address, the code hash it was added with, and whether it takes new
+    ///         calls. A module is never replaced or removed.
+    struct Module {
+        address impl;
+        bytes32 codehash;
+        bool open;
+    }
+
+    /// @notice A module the admin has proposed, and the earliest time it can be added.
+    struct PendingModule {
+        address impl;
+        bytes32 codehash;
+        uint64 eta;
     }
 
     /// @notice Why one item of a batch was refused. In `openCalls` the item is rejected (`CallRejected`) and the
     ///         rest of the batch opens. In `settleCalls` and `voidCalls` a call that is already final or belongs to
     ///         an exited epoch is skipped (`CallSkipped`); any other refusal reverts the batch with the item's index.
     ///         New values are only ever appended.
+    ///         `ModuleRefused` and `NotDecided` carry the module's own code beside them.
     enum Refusal {
         Expired,
-        BadSide,
         BadStake,
-        BadLength,
+        Duplicate,
         NoPermission,
         OverPerCallMax,
         PriceBelowMin,
         PriceOutOfRange,
         FeeTooHigh,
-        WrongMatch,
-        EntryOutOfRange,
-        Duplicate,
         FloatShort,
         DailyLossLimit,
+        HouseShort,
+        UnknownModule,
+        ModuleClosed,
+        ModuleCodeChanged,
+        BadReadingIndex,
+        WrongMatch,
+        ModuleRefused,
+        ModuleFailed,
         UnknownCall,
         StaleCall,
-        NotConsecutive,
-        NotFirstAtOrAfter,
-        Overshoot,
-        BadVoidReason,
         AlreadyFinal,
-        HouseShort,
-        BadReadingIndex
+        NotDecided,
+        BadVoidLabel
     }
 
     struct Config {
@@ -158,16 +165,13 @@ contract UpDownVault {
         /// Seconds added to block time before dividing into days, to place the daily loss limit's day boundary.
         /// 0 is midnight UTC; 28800 is midnight in Kuala Lumpur (UTC+8).
         uint32 dayOffsetSeconds;
-        /// Highest price a call may carry, x100 (475 = 4.75x).
+        /// Highest price a call may carry, x100 (1000 = 10.00x).
         uint16 maxPriceX100;
-        /// Seconds past the settle time a settle reading may be before the call must be voided (`late_tick`).
-        /// The engine's default is 20.
-        uint32 maxOvershootSeconds;
-        /// How many readings after the one the player saw a call may still open on.
-        uint64 maxEntryLag;
-        /// Seconds between the admin proposing a new operator, oracle or guardian key and the change being
-        /// possible. Must be above 0. Recommended: 24 hours.
+        /// Seconds between the admin proposing a new operator, oracle or guardian key, or a new module, and the
+        /// change being possible. Must be above 0. Recommended: 24 hours.
         uint32 keyChangeDelay;
+        /// Gas a module call may use. Suggested: 200,000. At least `MIN_MODULE_GAS`.
+        uint32 moduleGasLimit;
     }
 
     /// @notice The keys the admin can replace, each only after `keyChangeDelay`.
@@ -179,19 +183,12 @@ contract UpDownVault {
 
     // -------------------------------------------------------------------------------------------- constants
 
-    /// @notice Void reason codes. They mirror the engine's `void_reason` values.
-    uint8 public constant VOID_MATCH_GONE = 1;
-    uint8 public constant VOID_CLOCK_STOPPED = 2;
-    uint8 public constant VOID_CLOCK_REWOUND = 3;
-    uint8 public constant VOID_LATE_TICK = 4;
-    uint8 public constant VOID_CANCELLED = 5;
-    uint8 public constant VOID_NOT_RACING = 6;
-    uint8 public constant VOID_LAPPED = 7;
-    uint8 public constant VOID_FEED_STALE = 8;
-    uint8 public constant MAX_VOID_REASON = 8;
-
     /// @notice A price must pay more than the stake back.
     uint16 public constant MIN_PRICE_X100 = 101;
+    /// @notice The least gas a module call may be given.
+    uint32 public constant MIN_MODULE_GAS = 50_000;
+    /// @notice The most readings one call may name for its module.
+    uint256 public constant MAX_READINGS_PER_CALL = 16;
 
     uint16 internal constant BPS = 10_000;
     bytes32 internal constant DONE = bytes32(uint256(1));
@@ -202,13 +199,13 @@ contract UpDownVault {
         "Permission(address account,address deviceKey,uint256 floatCap,uint256 perCallMax,uint256 dailyLossLimit,uint64 validUntil,uint64 nonce)"
     );
     bytes32 public constant CALL_INTENT_TYPEHASH = keccak256(
-        "CallIntent(address account,bytes32 matchId,uint8 side,uint256 stake,uint32 length,uint16 minPriceX100,uint16 maxFeeBps,uint64 readingSeen,uint256 nonce,uint64 deadline)"
+        "CallIntent(address account,uint32 module,bytes32 matchId,uint8 pick,uint256 stake,uint16 minPriceX100,uint16 maxFeeBps,bytes terms,uint256 nonce,uint64 deadline)"
     );
-    bytes32 public constant READING_TYPEHASH = keccak256("Reading(bytes32 matchId,uint64 seq,int32 clock,int64 lead)");
+    bytes32 public constant READING_TYPEHASH = keccak256("Reading(bytes32 matchId,uint64 seq,int64 clock,bytes32 data)");
     bytes32 internal constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 internal constant NAME_HASH = keccak256("UpDownVault");
-    bytes32 internal constant VERSION_HASH = keccak256("1");
+    bytes32 internal constant VERSION_HASH = keccak256("2");
 
     // ------------------------------------------------------------------------------------------- immutables
 
@@ -219,9 +216,8 @@ contract UpDownVault {
     uint32 public immutable silenceSeconds;
     uint32 public immutable dayOffsetSeconds;
     uint16 public immutable maxPriceX100;
-    uint32 public immutable maxOvershootSeconds;
-    uint64 public immutable maxEntryLag;
     uint32 public immutable keyChangeDelay;
+    uint32 public immutable moduleGasLimit;
 
     uint256 internal immutable _chainId;
     bytes32 internal immutable _domainSeparator;
@@ -280,6 +276,8 @@ contract UpDownVault {
     mapping(address account => mapping(address deviceKey => uint64)) public permissionNonce;
     /// @notice Call id (intent digest) => hash of its record while open, `DONE` once settled or voided.
     mapping(bytes32 id => bytes32) public calls;
+    mapping(uint32 id => Module) public modules;
+    mapping(uint32 id => PendingModule) public pendingModules;
 
     // ---------------------------------------------------------------------------------------------- events
 
@@ -289,13 +287,13 @@ contract UpDownVault {
     event Recalled(address indexed account, address indexed by, uint256 amount);
     event Exited(address indexed account, uint256 amount, uint256 refundedStake, uint32 newEpoch);
     event CallOpened(bytes32 indexed id, address indexed account, address deviceKey, CallRecord call);
-    event CallSettled(
-        bytes32 indexed id, address indexed account, Outcome outcome, uint256 returned, uint256 fee, uint64 settleSeq
-    );
-    event CallVoided(bytes32 indexed id, address indexed account, uint8 reason, uint256 returned);
+    event CallSettled(bytes32 indexed id, address indexed account, Outcome outcome, uint256 returned, uint256 fee);
+    /// @notice A call returned whole: by the operator (`voidCalls`) or because its module proved it could not be
+    ///         fairly decided (`settleCalls`).
+    event CallVoided(bytes32 indexed id, address indexed account, bytes32 label, uint256 returned);
     /// @notice An item of an `openCalls` batch that did not open. Nothing of it was taken; the engine returns the
-    ///         stake as `chain_rejected`.
-    event CallRejected(bytes32 indexed id, address indexed account, uint256 index, Refusal why);
+    ///         stake as `chain_rejected`. `code` is the module's refusal code when `why` is `ModuleRefused`.
+    event CallRejected(bytes32 indexed id, address indexed account, uint256 index, Refusal why, uint16 code);
     /// @notice An item of a `settleCalls` or `voidCalls` batch that was already final (a retried batch) or belonged
     ///         to an epoch its account has exited. Nothing changed.
     event CallSkipped(bytes32 indexed id, uint256 index, Refusal why);
@@ -311,6 +309,11 @@ contract UpDownVault {
     event KeyChangeProposed(Role indexed role, address current, address proposed, uint64 eta);
     event KeyChangeCancelled(Role indexed role, address proposed);
     event KeyChanged(Role indexed role, address previous, address current);
+    event ModuleProposed(uint32 indexed id, address impl, bytes32 codehash, uint64 eta);
+    event ModuleProposalCancelled(uint32 indexed id);
+    event ModuleAdded(uint32 indexed id, address impl, bytes32 codehash);
+    event ModuleClosed(uint32 indexed id, address indexed by);
+    event ModuleReopened(uint32 indexed id);
 
     // ---------------------------------------------------------------------------------------------- errors
 
@@ -333,13 +336,21 @@ contract UpDownVault {
     error OperatorActive();
     error NothingToExit();
     error BadReading(uint256 index);
-    error SettleRefused(uint256 index, Refusal why);
+    error SettleRefused(uint256 index, Refusal why, uint16 code);
     error VoidRefused(uint256 index, Refusal why);
     error TransferFailed();
     error Overflow();
     error RolesMustDiffer();
     error NoPendingKey();
     error KeyChangeNotReady(uint64 eta);
+    error BadModule();
+    error ModuleExists();
+    error UnknownModuleId();
+    error NoPendingModule();
+    error ModuleNotReady(uint64 eta);
+    error ModuleNotOpen();
+    error ModuleNotClosed();
+    error NotEnoughGas();
 
     // ------------------------------------------------------------------------------------------- modifiers
 
@@ -361,7 +372,8 @@ contract UpDownVault {
 
     // ------------------------------------------------------------------------------------------ constructor
 
-    constructor(Config memory c) {
+    /// @param initialModules Registered at deploy, as ids 1, 2, ...: as public as the vault itself, so no delay.
+    constructor(Config memory c, address[] memory initialModules) {
         if (
             c.token == address(0) || c.admin == address(0) || c.operator == address(0) || c.oracle == address(0)
                 || c.guardian == address(0) || c.feeRecipient == address(0)
@@ -370,7 +382,9 @@ contract UpDownVault {
         if (c.unit == 0 || c.feeLimitBps > BPS || c.silenceSeconds == 0 || c.dayOffsetSeconds >= 1 days) {
             revert BadConfig();
         }
-        if (c.maxPriceX100 < MIN_PRICE_X100 || c.keyChangeDelay == 0) revert BadConfig();
+        if (c.maxPriceX100 < MIN_PRICE_X100 || c.keyChangeDelay == 0 || c.moduleGasLimit < MIN_MODULE_GAS) {
+            revert BadConfig();
+        }
         if (c.operator == c.oracle) revert RolesMustDiffer();
 
         token = IERC20(c.token);
@@ -385,9 +399,15 @@ contract UpDownVault {
         silenceSeconds = c.silenceSeconds;
         dayOffsetSeconds = c.dayOffsetSeconds;
         maxPriceX100 = c.maxPriceX100;
-        maxOvershootSeconds = c.maxOvershootSeconds;
-        maxEntryLag = c.maxEntryLag;
         keyChangeDelay = c.keyChangeDelay;
+        moduleGasLimit = c.moduleGasLimit;
+        for (uint256 i; i < initialModules.length; ++i) {
+            address impl = initialModules[i];
+            if (impl.code.length == 0) revert BadModule();
+            uint32 id = uint32(i + 1);
+            modules[id] = Module({impl: impl, codehash: impl.codehash, open: true});
+            emit ModuleAdded(id, impl, impl.codehash);
+        }
 
         _chainId = block.chainid;
         _domainSeparator = _buildDomainSeparator();
@@ -449,12 +469,12 @@ contract UpDownVault {
         uint256 freeUnits = h.free / unit;
         uint256 lockUnits;
         for (uint256 i; i < items.length; ++i) {
-            (bytes32 id, Refusal why, bool ok, uint256 liab) =
+            (bytes32 id, Refusal why, uint16 code, bool ok, uint256 liab) =
                 _open(items[i], readings, day, ceiling, freeUnits - lockUnits);
             if (ok) {
                 lockUnits += liab;
             } else {
-                emit CallRejected(id, items[i].intent.account, i, why);
+                emit CallRejected(id, items[i].intent.account, i, why, code);
             }
         }
         if (lockUnits != 0) {
@@ -463,11 +483,9 @@ contract UpDownVault {
         }
     }
 
-    /// @notice Settles a batch of calls on the first oracle reading at or after each call's settle time.
-    /// @dev    "First" is proven by the reading before it: `prev` and `settle` are readings of the same match
-    ///         with consecutive sequence numbers, `prev.clock < settleAt <= settle.clock`, and `prev` is not before
-    ///         the entry reading. The oracle signs one reading per sequence number (and anchors roots of them
-    ///         off-chain), so no reading lies between the two.
+    /// @notice Settles a batch of calls. Each call's module decides it from the evidence readings the item names;
+    ///         the vault moves the money. A call the module proves cannot be fairly decided is returned whole. A
+    ///         call already final, or of an exited epoch, is skipped; anything else that does not decide reverts.
     function settleCalls(SettleItem[] calldata items, SignedReading[] calldata readings) external onlyOperator {
         _verifyReadings(readings);
         uint256 day = _today();
@@ -491,7 +509,7 @@ contract UpDownVault {
         uint256 releaseUnits;
         for (uint256 i; i < items.length; ++i) {
             VoidItem calldata v = items[i];
-            if (v.reason == 0 || v.reason > MAX_VOID_REASON) revert VoidRefused(i, Refusal.BadVoidReason);
+            if (v.label == bytes32(0)) revert VoidRefused(i, Refusal.BadVoidLabel);
             (bool live, bool skip, Refusal why) = _checkLive(v.id, v.call);
             if (skip) {
                 emit CallSkipped(v.id, i, why);
@@ -506,7 +524,7 @@ contract UpDownVault {
             a.float = _u96(uint256(a.float) + back);
             calls[v.id] = DONE;
             releaseUnits += liab;
-            emit CallVoided(v.id, v.call.account, v.reason, back);
+            emit CallVoided(v.id, v.call.account, v.label, back);
         }
         House memory h = house;
         uint256 rel = releaseUnits * unit;
@@ -674,6 +692,58 @@ contract UpDownVault {
         }
     }
 
+    // ============================================================================================== modules
+
+    /// @notice Proposes a new rule module under an unused id. It can be added `keyChangeDelay` seconds from now,
+    ///         with the code it has now, so anyone watching the vault sees it coming.
+    function proposeModule(uint32 id, address impl) external onlyAdmin {
+        if (id == 0 || modules[id].impl != address(0)) revert ModuleExists();
+        if (impl.code.length == 0) revert BadModule();
+        uint64 eta = uint64(block.timestamp) + keyChangeDelay;
+        bytes32 codehash = impl.codehash;
+        pendingModules[id] = PendingModule({impl: impl, codehash: codehash, eta: eta});
+        emit ModuleProposed(id, impl, codehash, eta);
+    }
+
+    function cancelModule(uint32 id) external onlyAdmin {
+        if (pendingModules[id].impl == address(0)) revert NoPendingModule();
+        delete pendingModules[id];
+        emit ModuleProposalCancelled(id);
+    }
+
+    /// @notice Adds a proposed module once its delay has passed, if its code is still what was proposed.
+    function addModule(uint32 id) external onlyAdmin {
+        PendingModule memory p = pendingModules[id];
+        if (p.impl == address(0)) revert NoPendingModule();
+        if (block.timestamp < p.eta) revert ModuleNotReady(p.eta);
+        if (p.impl.codehash != p.codehash) revert BadModule();
+        delete pendingModules[id];
+        modules[id] = Module({impl: p.impl, codehash: p.codehash, open: true});
+        emit ModuleAdded(id, p.impl, p.codehash);
+    }
+
+    /// @notice Stops a module taking new calls. Its open calls still settle, void and exit. Admin or guardian.
+    function closeModule(uint32 id) external {
+        if (msg.sender != admin && msg.sender != guardian) revert NotAllowed();
+        Module storage m = modules[id];
+        if (m.impl == address(0)) revert UnknownModuleId();
+        if (!m.open) revert ModuleNotOpen();
+        m.open = false;
+        emit ModuleClosed(id, msg.sender);
+    }
+
+    /// @notice Lets a closed module take new calls again, at once, like `unpause`: its code is the code that was
+    ///         announced and added (checked again here), so reopening brings in nothing new. A guardian's close,
+    ///         mistaken or by a stolen key, is therefore undone by the admin without waiting.
+    function reopenModule(uint32 id) external onlyAdmin {
+        Module storage m = modules[id];
+        if (m.impl == address(0)) revert UnknownModuleId();
+        if (m.open) revert ModuleNotClosed();
+        if (m.impl.codehash != m.codehash) revert BadModule();
+        m.open = true;
+        emit ModuleReopened(id);
+    }
+
     // ============================================================================================= guardian
 
     /// @notice Stops new fills and new calls. Settling, voids, recalls, exits and fee sweeps keep working.
@@ -685,21 +755,16 @@ contract UpDownVault {
 
     // ================================================================================================ rules
 
-    /// @notice `rules::outcome` restated: Up wins if the lead rose, Down if it fell, unchanged is a tie.
-    function outcome(uint8 side, int64 entryLead, int64 settleLead) public pure returns (Outcome) {
-        if (settleLead == entryLead) return Outcome.Tied;
-        return ((settleLead > entryLead) == (side == 0)) ? Outcome.Won : Outcome.Lost;
-    }
-
     /// @notice `rules::payout` restated: stake times price, rounded down to a whole unit.
     function payout(uint256 stakeUnits, uint16 priceX100) public pure returns (uint256) {
         return stakeUnits * priceX100 / 100;
     }
 
-    /// @notice `rules::returned` restated, on the stake after the fee.
+    /// @notice `rules::returned` restated, on the stake after the fee: the payout on a win, the stake on a level
+    ///         result or a void, nothing on a loss.
     function returned(Outcome o, uint256 stakeUnits, uint16 priceX100) public pure returns (uint256) {
         if (o == Outcome.Won) return payout(stakeUnits, priceX100);
-        if (o == Outcome.Tied) return stakeUnits;
+        if (o == Outcome.Level || o == Outcome.Void) return stakeUnits;
         return 0;
     }
 
@@ -738,7 +803,7 @@ contract UpDownVault {
 
     /// @notice The call's id: the EIP-712 digest of its intent.
     function hashIntent(CallIntent calldata i) external view returns (bytes32) {
-        return _hashTypedData(keccak256(abi.encode(CALL_INTENT_TYPEHASH, i)));
+        return _intentDigest(i);
     }
 
     function hashReading(Reading calldata r) external view returns (bytes32) {
@@ -759,52 +824,48 @@ contract UpDownVault {
 
     // =========================================================================================== internals
 
-    /// @dev Checks one call and opens it, or returns why not without changing anything.
+    /// @dev Checks one call and opens it, or returns why not without changing anything. The module is asked last,
+    ///      once everything the vault itself checks has passed.
     function _open(
         OpenItem calldata o,
         SignedReading[] calldata readings,
         uint256 day,
         uint16 ceiling,
         uint256 houseFreeUnits
-    ) internal returns (bytes32 id, Refusal why, bool ok, uint256 liabUnits) {
+    ) internal returns (bytes32 id, Refusal why, uint16 code, bool ok, uint256 liabUnits) {
         CallIntent calldata it = o.intent;
-        id = _hashTypedData(keccak256(abi.encode(CALL_INTENT_TYPEHASH, it)));
-        if (it.deadline < block.timestamp) return (id, Refusal.Expired, false, 0);
-        if (it.side > 1) return (id, Refusal.BadSide, false, 0);
-        if (it.stake == 0 || it.stake % unit != 0) return (id, Refusal.BadStake, false, 0);
-        if (it.length == 0) return (id, Refusal.BadLength, false, 0);
-        if (calls[id] != bytes32(0)) return (id, Refusal.Duplicate, false, 0);
+        id = _intentDigest(it);
+        if (it.deadline < block.timestamp) return (id, Refusal.Expired, 0, false, 0);
+        if (it.stake == 0 || it.stake % unit != 0) return (id, Refusal.BadStake, 0, false, 0);
+        if (calls[id] != bytes32(0)) return (id, Refusal.Duplicate, 0, false, 0);
 
         address key = _recover(id, o.signature);
         StoredPermission memory p = permissions[it.account][key];
-        if (key == address(0) || p.validUntil < block.timestamp) return (id, Refusal.NoPermission, false, 0);
+        if (key == address(0) || p.validUntil < block.timestamp) return (id, Refusal.NoPermission, 0, false, 0);
 
         uint256 stakeUnits = it.stake / unit;
-        if (stakeUnits > p.perCallMaxUnits) return (id, Refusal.OverPerCallMax, false, 0);
-        if (o.priceX100 < it.minPriceX100) return (id, Refusal.PriceBelowMin, false, 0);
+        if (stakeUnits > p.perCallMaxUnits) return (id, Refusal.OverPerCallMax, 0, false, 0);
+        if (o.priceX100 < it.minPriceX100) return (id, Refusal.PriceBelowMin, 0, false, 0);
         if (o.priceX100 < MIN_PRICE_X100 || o.priceX100 > maxPriceX100) {
-            return (id, Refusal.PriceOutOfRange, false, 0);
+            return (id, Refusal.PriceOutOfRange, 0, false, 0);
         }
         uint256 fee;
         (fee,, liabUnits) = _amounts(stakeUnits, o.feeBps, o.priceX100);
         // The fee actually charged, after rounding, must sit within both limits, not just its rate.
         uint256 maxBps = ceiling < it.maxFeeBps ? ceiling : it.maxFeeBps;
-        if (o.feeBps > maxBps || fee * BPS > stakeUnits * maxBps) return (id, Refusal.FeeTooHigh, false, 0);
-
-        if (o.entry >= readings.length) return (id, Refusal.BadReadingIndex, false, 0);
-        Reading calldata r = readings[o.entry].reading;
-        if (r.matchId != it.matchId) return (id, Refusal.WrongMatch, false, 0);
-        if (r.seq < it.readingSeen || r.seq - it.readingSeen > maxEntryLag) {
-            return (id, Refusal.EntryOutOfRange, false, 0);
-        }
+        if (o.feeBps > maxBps || fee * BPS > stakeUnits * maxBps) return (id, Refusal.FeeTooHigh, 0, false, 0);
 
         Account storage a = accounts[it.account];
-        if (a.float < it.stake) return (id, Refusal.FloatShort, false, 0);
-        int256 lossSoFar = a.day == day ? int256(a.dayLossUnits) : int256(0);
+        if (a.float < it.stake) return (id, Refusal.FloatShort, 0, false, 0);
+        // Today's profit does not buy room past the limit: open stakes may outlive midnight, and tomorrow starts at 0.
+        int256 lossSoFar = a.day == day && a.dayLossUnits > 0 ? int256(a.dayLossUnits) : int256(0);
         if (lossSoFar + int256(uint256(a.openStakeUnits) + stakeUnits) > int256(uint256(p.dailyLossUnits))) {
-            return (id, Refusal.DailyLossLimit, false, 0);
+            return (id, Refusal.DailyLossLimit, 0, false, 0);
         }
-        if (liabUnits > houseFreeUnits) return (id, Refusal.HouseShort, false, 0);
+        if (liabUnits > houseFreeUnits) return (id, Refusal.HouseShort, 0, false, 0);
+
+        (bool allowed, Refusal mwhy, uint16 mcode, bytes32 st) = _moduleOpen(it, o.entry, readings);
+        if (!allowed) return (id, mwhy, mcode, false, 0);
 
         ok = true;
         a.float = uint96(uint256(a.float) - it.stake);
@@ -814,18 +875,36 @@ contract UpDownVault {
 
         CallRecord memory rec = CallRecord({
             account: it.account,
+            module: it.module,
             matchId: it.matchId,
-            side: it.side,
+            pick: it.pick,
             stakeUnits: uint64(stakeUnits),
             priceX100: o.priceX100,
             feeBps: o.feeBps,
-            entryLead: r.lead,
-            entrySeq: r.seq,
-            settleAt: int64(r.clock) + int64(uint64(it.length)),
-            epoch: a.epoch
+            epoch: a.epoch,
+            state: st
         });
         calls[id] = keccak256(abi.encode(rec));
         emit CallOpened(id, it.account, key, rec);
+    }
+
+    /// @dev Asks the intent's module whether the call may open: the state to keep if it may, else why not.
+    function _moduleOpen(CallIntent calldata it, uint256[] calldata entry, SignedReading[] calldata readings)
+        internal
+        view
+        returns (bool allowed, Refusal why, uint16 code, bytes32 st)
+    {
+        Module memory m = modules[it.module];
+        if (m.impl == address(0)) return (false, Refusal.UnknownModule, 0, 0);
+        if (!m.open) return (false, Refusal.ModuleClosed, 0, 0);
+        if (m.impl.codehash != m.codehash) return (false, Refusal.ModuleCodeChanged, 0, 0);
+        (bool found, Refusal bad, Reading[] memory got) = _gather(entry, readings, it.matchId);
+        if (!found) return (false, bad, 0, 0);
+        (bool ok, bytes32 w0, bytes32 w1,) =
+            _callModule(m.impl, abi.encodeCall(IRuleModule.open, (it.matchId, it.pick, it.terms, got)), 2);
+        if (!ok || uint256(w1) > type(uint16).max) return (false, Refusal.ModuleFailed, 0, 0);
+        if (uint256(w1) != 0) return (false, Refusal.ModuleRefused, uint16(uint256(w1)), 0);
+        return (true, Refusal.Expired, 0, w0);
     }
 
     function _settle(uint256 i, SettleItem calldata s, SignedReading[] calldata readings, uint256 day)
@@ -838,24 +917,10 @@ contract UpDownVault {
             emit CallSkipped(s.id, i, why);
             return (false, 0, 0, 0);
         }
-        if (!live) revert SettleRefused(i, why);
-        if (s.prev >= readings.length || s.settle >= readings.length) {
-            revert SettleRefused(i, Refusal.BadReadingIndex);
-        }
+        if (!live) revert SettleRefused(i, why, 0);
         done = true;
 
-        Reading calldata p = readings[s.prev].reading;
-        Reading calldata q = readings[s.settle].reading;
-        if (p.matchId != c.matchId || q.matchId != c.matchId) revert SettleRefused(i, Refusal.WrongMatch);
-        if (q.seq != p.seq + 1 || p.seq < c.entrySeq) revert SettleRefused(i, Refusal.NotConsecutive);
-        if (!(int64(p.clock) < c.settleAt && int64(q.clock) >= c.settleAt)) {
-            revert SettleRefused(i, Refusal.NotFirstAtOrAfter);
-        }
-        if (int64(q.clock) - c.settleAt > int64(uint64(maxOvershootSeconds))) {
-            revert SettleRefused(i, Refusal.Overshoot);
-        }
-
-        Outcome o = outcome(c.side, c.entryLead, q.lead);
+        (Outcome o, bytes32 label) = _moduleDecide(i, c, s.evidence, readings);
         (uint256 fee, uint256 pay, uint256 liab) = _amounts(c.stakeUnits, c.feeBps, c.priceX100);
         uint256 back;
         if (o == Outcome.Won) {
@@ -865,6 +930,7 @@ contract UpDownVault {
             houseGainUnits = liab + (c.stakeUnits - fee);
             feeUnits = fee;
         } else {
+            // Level, or a void the module proved: the whole stake comes back, fee included.
             back = c.stakeUnits;
             houseGainUnits = liab;
         }
@@ -882,7 +948,90 @@ contract UpDownVault {
             a.dayLossUnits += loss;
         }
         calls[s.id] = DONE;
-        emit CallSettled(s.id, c.account, o, back * unit, feeUnits * unit, q.seq);
+        if (o == Outcome.Void) emit CallVoided(s.id, c.account, label, back * unit);
+        else emit CallSettled(s.id, c.account, o, back * unit, feeUnits * unit);
+    }
+
+    /// @dev Asks the call's module how it came out, or reverts the batch: evidence that does not decide the call
+    ///      is a bad proof. A closed module still decides the calls opened under it.
+    function _moduleDecide(
+        uint256 i,
+        CallRecord calldata c,
+        uint256[] calldata evidence,
+        SignedReading[] calldata readings
+    ) internal view returns (Outcome o, bytes32 label) {
+        Module memory m = modules[c.module];
+        if (m.impl == address(0)) revert SettleRefused(i, Refusal.UnknownModule, 0);
+        if (m.impl.codehash != m.codehash) revert SettleRefused(i, Refusal.ModuleCodeChanged, 0);
+        (bool found, Refusal bad, Reading[] memory got) = _gather(evidence, readings, c.matchId);
+        if (!found) revert SettleRefused(i, bad, 0);
+        (bool ok, bytes32 w0, bytes32 w1, bytes32 w2) =
+            _callModule(m.impl, abi.encodeCall(IRuleModule.decide, (c.matchId, c.pick, c.state, got)), 3);
+        if (!ok || uint256(w0) > uint256(type(uint8).max) || uint256(w2) > type(uint16).max) {
+            revert SettleRefused(i, Refusal.ModuleFailed, 0);
+        }
+        uint256 raw = uint256(w0);
+        if (raw > uint256(uint8(Outcome.Void))) revert SettleRefused(i, Refusal.ModuleFailed, 0);
+        o = Outcome(uint8(raw));
+        label = w1;
+        if (uint256(w2) != 0 || o == Outcome.NotYet) revert SettleRefused(i, Refusal.NotDecided, uint16(uint256(w2)));
+        if (o == Outcome.Void && label == bytes32(0)) revert SettleRefused(i, Refusal.ModuleFailed, 0);
+    }
+
+    /// @dev The readings a call names, each checked to be in the batch and of the call's market.
+    function _gather(uint256[] calldata idx, SignedReading[] calldata readings, bytes32 matchId)
+        internal
+        pure
+        returns (bool found, Refusal bad, Reading[] memory got)
+    {
+        if (idx.length > MAX_READINGS_PER_CALL) return (false, Refusal.BadReadingIndex, got);
+        got = new Reading[](idx.length);
+        for (uint256 k; k < idx.length; ++k) {
+            if (idx[k] >= readings.length) return (false, Refusal.BadReadingIndex, got);
+            Reading calldata r = readings[idx[k]].reading;
+            if (r.matchId != matchId) return (false, Refusal.WrongMatch, got);
+            got[k] = r;
+        }
+        return (true, Refusal.Expired, got);
+    }
+
+    /// @dev Calls a module read-only with `moduleGasLimit`, reading back at most three words. Refuses to run with
+    ///      less gas than the limit can be forwarded with, so a call is never failed by starving it.
+    function _callModule(address impl, bytes memory data, uint256 words)
+        internal
+        view
+        returns (bool ok, bytes32 w0, bytes32 w1, bytes32 w2)
+    {
+        uint256 g = moduleGasLimit;
+        if (gasleft() < g + g / 63 + 10_000) revert NotEnoughGas();
+        assembly ("memory-safe") {
+            let out := mload(0x40)
+            ok := staticcall(g, impl, add(data, 32), mload(data), out, 96)
+            if lt(returndatasize(), mul(words, 32)) { ok := 0 }
+            w0 := mload(out)
+            w1 := mload(add(out, 32))
+            w2 := mload(add(out, 64))
+        }
+    }
+
+    function _intentDigest(CallIntent calldata it) internal view returns (bytes32) {
+        return _hashTypedData(
+            keccak256(
+                abi.encode(
+                    CALL_INTENT_TYPEHASH,
+                    it.account,
+                    it.module,
+                    it.matchId,
+                    it.pick,
+                    it.stake,
+                    it.minPriceX100,
+                    it.maxFeeBps,
+                    keccak256(it.terms),
+                    it.nonce,
+                    it.deadline
+                )
+            )
+        );
     }
 
     /// @dev Whether `c` is the open call `id` of its account's current epoch (`live`); whether it is already

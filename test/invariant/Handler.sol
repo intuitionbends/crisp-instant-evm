@@ -3,16 +3,23 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {UpDownVault} from "../../src/UpDownVault.sol";
+import {Reading} from "../../src/RuleModule.sol";
 import {MockUSDT, MockSmartAccount} from "../utils/Mocks.sol";
 
 /// @notice Drives the vault through random sequences of every state-changing function, as the operator, the
-///         players, the admin, the guardian and outsiders would. It keeps a shadow ledger worked out from the
-///         engine's rules independently of the contract, and counts any attack that succeeds.
+///         players, the admin, the guardian and outsiders would, on two modules side by side: module 1 (the line
+///         game) and module 2, a toy that answers won, lost, level or void as its evidence reading says. It keeps a
+///         shadow ledger worked out independently of the contract, and counts any attack that succeeds.
 contract Handler is Test {
     uint256 internal constant CENT = 1e16;
     uint256 internal constant USDT = 1e18;
     uint256 internal constant N = 4;
     uint256 public constant DAILY_LIMIT = 1_500 * USDT;
+    uint32 internal constant LINE = 1;
+    uint32 internal constant TOY = 2;
+    uint32 internal constant LATE = 20;
+    bytes32 internal constant TOY_STATE = bytes32(uint256(7));
+    int64 internal constant SETTLE_AT = 630; // every line call opens at clock 600 for 30 seconds
 
     UpDownVault public vault;
     MockUSDT public usdt;
@@ -38,9 +45,11 @@ contract Handler is Test {
     uint256 public shadowFees;
     uint256 public attacksSucceeded;
 
+    /// An open call as the handler tracks it: the vault's record, and module 1's entry lead.
     struct Open {
         bytes32 id;
         UpDownVault.CallRecord rec;
+        int64 entryLead;
     }
 
     Open[] internal opens;
@@ -96,6 +105,7 @@ contract Handler is Test {
         }
         nextSeq[keccak256("m0")] = 1;
         nextSeq[keccak256("m1")] = 1;
+        nextSeq[keccak256("toy")] = 1;
     }
 
     // ----------------------------------------------------------------------------------------- helpers
@@ -124,13 +134,34 @@ contract Handler is Test {
         return abi.encodePacked(r, s, v);
     }
 
-    function _reading(bytes32 m, uint64 s, int32 clock, int64 lead)
+    function _signed(bytes32 m, uint64 s, int64 clock, bytes32 data)
         internal
         view
         returns (UpDownVault.SignedReading memory)
     {
-        UpDownVault.Reading memory r = UpDownVault.Reading({matchId: m, seq: s, clock: clock, lead: lead});
+        Reading memory r = Reading({matchId: m, seq: s, clock: clock, data: data});
         return UpDownVault.SignedReading({reading: r, signature: _sign(oracleKey, vault.hashReading(r))});
+    }
+
+    function _lead(int64 lead) internal pure returns (bytes32) {
+        return bytes32(uint256(int256(lead)));
+    }
+
+    function _idx(uint256 i) internal pure returns (uint256[] memory a) {
+        a = new uint256[](1);
+        a[0] = i;
+    }
+
+    function _idx(uint256 i, uint256 j) internal pure returns (uint256[] memory a) {
+        a = new uint256[](2);
+        a[0] = i;
+        a[1] = j;
+    }
+
+    function _lineState(int64 lead, uint64 s) internal pure returns (bytes32) {
+        return bytes32(
+            uint256(uint64(lead)) | (uint256(s) << 64) | (uint256(uint64(SETTLE_AT)) << 128) | (uint256(LATE) << 192)
+        );
     }
 
     /// The engine's rule, worked out here and not by the contract: fee down to the cent, payout on the rest.
@@ -150,6 +181,47 @@ contract Handler is Test {
         vm.warp(vm.getBlockTimestamp() + secs);
     }
 
+    /// The evidence readings for settling `o`, and how the handler expects it to come out (0 won, 1 lost,
+    /// 2 level, 3 void). Module 1: a reading pair straddling 630, the second `late` seconds past it. Toy: one
+    /// reading naming the outcome.
+    function _evidence(Open memory o, int64 lead, uint256 late, uint256 toyOutcome)
+        internal
+        returns (UpDownVault.SignedReading[] memory rs, uint256[] memory idx, uint256 expect)
+    {
+        bytes32 m = o.rec.matchId;
+        uint64 s = nextSeq[m];
+        if (o.rec.module == TOY) {
+            nextSeq[m] = s + 1;
+            rs = new UpDownVault.SignedReading[](1);
+            rs[0] = _signed(m, s, 0, bytes32(toyOutcome & 3));
+            return (rs, _idx(0), toyOutcome & 3);
+        }
+        nextSeq[m] = s + 2;
+        rs = new UpDownVault.SignedReading[](2);
+        rs[0] = _signed(m, s, SETTLE_AT - 1, _lead(o.entryLead));
+        rs[1] = _signed(m, s + 1, SETTLE_AT + int64(uint64(late)), _lead(lead));
+        idx = _idx(0, 1);
+        if (late > LATE) expect = 3;
+        else if (lead == o.entryLead) expect = 2;
+        else expect = ((lead > o.entryLead) == (o.rec.pick == 0)) ? 0 : 1;
+    }
+
+    /// Moves the shadow ledger for a call that came out `expect`.
+    function _book(Open memory o, uint256 expect) internal {
+        (uint256 fee, uint256 pay, uint256 liab) = _amounts(o.rec);
+        address a = o.rec.account;
+        shadowOpen[a] -= uint256(o.rec.stakeUnits) * CENT;
+        shadowLiability[a] -= liab * CENT;
+        if (expect == 0) {
+            shadowFloat[a] += pay * CENT;
+            shadowFees += fee * CENT;
+        } else if (expect == 1) {
+            shadowFees += fee * CENT;
+        } else {
+            shadowFloat[a] += uint256(o.rec.stakeUnits) * CENT;
+        }
+    }
+
     // ------------------------------------------------------------------------------------------ actions
 
     function fill(uint256 who, uint256 amount) external {
@@ -166,9 +238,15 @@ contract Handler is Test {
         calls["fill"]++;
     }
 
-    function open(uint256 who, bool up, uint256 stakeSeed, uint256 priceSeed, uint256 feeSeed, int64 lead, bool m1)
-        external
-    {
+    function open(
+        uint256 who,
+        uint8 pickSeed,
+        uint256 stakeSeed,
+        uint256 priceSeed,
+        uint256 feeSeed,
+        int64 lead,
+        uint8 kind
+    ) external {
         if (_paused()) return;
         uint256 i = who % N;
         address a = actors[i];
@@ -183,50 +261,56 @@ contract Handler is Test {
             shadowFloat[a] += top;
         }
         (,, uint16 ceiling,) = vault.state();
+        bool toy = kind % 3 == 2;
+        bytes32 m = toy ? keccak256("toy") : (kind % 3 == 1 ? keccak256("m1") : keccak256("m0"));
+        uint64 s = nextSeq[m]++;
+        int64 entryLead = int64(_bound(lead, -50_000, 50_000));
+        (,,, uint32 epoch,,,) = vault.accounts(a);
         UpDownVault.CallRecord memory rec = UpDownVault.CallRecord({
             account: a,
-            matchId: m1 ? keccak256("m1") : keccak256("m0"),
-            side: up ? 0 : 1,
+            module: toy ? TOY : LINE,
+            matchId: m,
+            pick: toy ? pickSeed % 4 : pickSeed % 2,
             stakeUnits: uint64(stakeCents),
             priceX100: uint16(_bound(priceSeed, 101, 500)),
             feeBps: uint16(_bound(feeSeed, 0, ceiling)),
-            entryLead: int64(_bound(lead, -50_000, 50_000)),
-            entrySeq: 0,
-            settleAt: 630,
-            epoch: 0
+            epoch: epoch,
+            state: toy ? TOY_STATE : _lineState(entryLead, s)
         });
-        (,,, rec.epoch,,,) = vault.accounts(a);
-        rec.entrySeq = nextSeq[rec.matchId]++;
-        _openCall(i, rec);
+        _openCall(i, rec, s, entryLead);
     }
 
-    function _openCall(uint256 i, UpDownVault.CallRecord memory rec) internal {
+    function _intent(UpDownVault.CallRecord memory rec, uint64 s) internal returns (UpDownVault.CallIntent memory) {
+        return UpDownVault.CallIntent({
+            account: rec.account,
+            module: rec.module,
+            matchId: rec.matchId,
+            pick: rec.pick,
+            stake: uint256(rec.stakeUnits) * CENT,
+            minPriceX100: 101,
+            maxFeeBps: 500,
+            terms: rec.module == TOY ? bytes("") : abi.encode(uint32(30), s, uint32(3), LATE),
+            nonce: ++nonce,
+            deadline: uint64(vm.getBlockTimestamp() + 60)
+        });
+    }
+
+    function _openCall(uint256 i, UpDownVault.CallRecord memory rec, uint64 s, int64 entryLead) internal {
         (,, uint256 liab) = _amounts(rec);
         (uint256 free,) = vault.house();
         if (free < liab * CENT) return;
 
-        UpDownVault.CallIntent memory it = UpDownVault.CallIntent({
-            account: rec.account,
-            matchId: rec.matchId,
-            side: rec.side,
-            stake: uint256(rec.stakeUnits) * CENT,
-            length: 30,
-            minPriceX100: 101,
-            maxFeeBps: 500,
-            readingSeen: rec.entrySeq,
-            nonce: ++nonce,
-            deadline: uint64(vm.getBlockTimestamp() + 60)
-        });
+        UpDownVault.CallIntent memory it = _intent(rec, s);
         UpDownVault.OpenItem[] memory items = new UpDownVault.OpenItem[](1);
         items[0] = UpDownVault.OpenItem({
             intent: it,
             signature: _sign(deviceKeys[i], vault.hashIntent(it)),
             priceX100: rec.priceX100,
             feeBps: rec.feeBps,
-            entry: 0
+            entry: _idx(0)
         });
         UpDownVault.SignedReading[] memory rs = new UpDownVault.SignedReading[](1);
-        rs[0] = _reading(rec.matchId, rec.entrySeq, 600, rec.entryLead);
+        rs[0] = _signed(rec.matchId, s, 600, _lead(entryLead));
         vm.prank(operator);
         vault.openCalls(items, rs);
         bytes32 id = vault.hashIntent(it);
@@ -235,52 +319,35 @@ contract Handler is Test {
             calls["openRejected"]++;
             return;
         }
+        if (vault.calls(id) != keccak256(abi.encode(rec))) attacksSucceeded++; // stored something unexpected
         lastItem = items[0];
         lastEntry = rs[0];
         haveLast = true;
 
         address a = rec.account;
-        opens.push(Open({id: id, rec: rec}));
+        opens.push(Open({id: id, rec: rec, entryLead: entryLead}));
         shadowFloat[a] -= uint256(rec.stakeUnits) * CENT;
         shadowOpen[a] += uint256(rec.stakeUnits) * CENT;
         shadowLiability[a] += liab * CENT;
-        calls["open"]++;
+        calls[rec.module == TOY ? "openToy" : "open"]++;
     }
 
-    function settle(uint256 pick, int64 lead, uint256 overshoot) external {
+    function settle(uint256 pick, int64 lead, uint256 late, uint256 toyOutcome) external {
         if (opens.length == 0) return;
         uint256 k = pick % opens.length;
         Open memory o = opens[k];
         lead = int64(_bound(lead, -50_000, 50_000));
-        int32 settleClock = int32(int64(o.rec.settleAt)) + int32(int256(_bound(overshoot, 0, 20)));
-        uint64 s = nextSeq[o.rec.matchId];
-        nextSeq[o.rec.matchId] = s + 2;
-        UpDownVault.SignedReading[] memory rs = new UpDownVault.SignedReading[](2);
-        rs[0] = _reading(o.rec.matchId, s, int32(int64(o.rec.settleAt)) - 1, o.rec.entryLead);
-        rs[1] = _reading(o.rec.matchId, s + 1, settleClock, lead);
+        (UpDownVault.SignedReading[] memory rs, uint256[] memory idx, uint256 expect) =
+            _evidence(o, lead, _bound(late, 0, 25), toyOutcome);
         UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: o.id, call: o.rec, prev: 0, settle: 1});
+        items[0] = UpDownVault.SettleItem({id: o.id, call: o.rec, evidence: idx});
         vm.prank(operator);
         vault.settleCalls(items, rs);
-
-        (uint256 fee, uint256 pay, uint256 liab) = _amounts(o.rec);
-        address a = o.rec.account;
-        shadowOpen[a] -= uint256(o.rec.stakeUnits) * CENT;
-        shadowLiability[a] -= liab * CENT;
-        bool tied = lead == o.rec.entryLead;
-        bool won = !tied && ((lead > o.rec.entryLead) == (o.rec.side == 0));
-        if (won) {
-            shadowFloat[a] += pay * CENT;
-            shadowFees += fee * CENT;
-        } else if (tied) {
-            shadowFloat[a] += uint256(o.rec.stakeUnits) * CENT;
-        } else {
-            shadowFees += fee * CENT;
-        }
+        _book(o, expect);
         lastSettled = o;
         haveSettled = true;
         _remove(k);
-        calls["settle"]++;
+        calls[expect == 3 ? "settleVoid" : "settle"]++;
     }
 
     // ------------------------------------------------------------------------------------ replays and griefing
@@ -303,19 +370,16 @@ contract Handler is Test {
     }
 
     /// The operator resends a settle that already landed, with a different result. Nothing may move.
-    function replaySettle(int64 lead) external {
+    function replaySettle(int64 lead, uint256 toyOutcome) external {
         if (!haveSettled) return;
         Open memory o = lastSettled;
         address a = o.rec.account;
         uint256 floatBefore = vault.floatOf(a);
         (uint128 feesBefore,,,) = vault.state();
-        uint64 s = nextSeq[o.rec.matchId];
-        nextSeq[o.rec.matchId] = s + 2;
-        UpDownVault.SignedReading[] memory rs = new UpDownVault.SignedReading[](2);
-        rs[0] = _reading(o.rec.matchId, s, int32(int64(o.rec.settleAt)) - 1, 0);
-        rs[1] = _reading(o.rec.matchId, s + 1, int32(int64(o.rec.settleAt)), int64(_bound(lead, -50_000, 50_000)));
+        (UpDownVault.SignedReading[] memory rs, uint256[] memory idx,) =
+            _evidence(o, int64(_bound(lead, -50_000, 50_000)), 0, toyOutcome);
         UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: o.id, call: o.rec, prev: 0, settle: 1});
+        items[0] = UpDownVault.SettleItem({id: o.id, call: o.rec, evidence: idx});
         vm.prank(operator);
         vault.settleCalls(items, rs); // must not revert: skipped
         (uint128 feesAfter,,,) = vault.state();
@@ -335,18 +399,41 @@ contract Handler is Test {
         // The victim needs float for the call, and room under the cap and the daily limit.
         if (shadowFloat[v] < stakeCents * CENT) return;
         (, uint48 vOpen,,,, uint32 vDay, int64 vLoss) = vault.accounts(v);
-        int256 lossToday = vDay == vault.today() ? int256(vLoss) : int256(0);
+        int256 lossToday = vDay == vault.today() && vLoss > 0 ? int256(vLoss) : int256(0);
         if (lossToday + int256(uint256(vOpen) + stakeCents) > int256(DAILY_LIMIT / CENT)) return;
         (uint256 free,) = vault.house();
         if (free < stakeCents * CENT * 4) return;
 
         bytes32 m = keccak256("m0");
         uint64 s = nextSeq[m]++;
+        (,,, uint32 epoch,,,) = vault.accounts(v);
+        UpDownVault.CallRecord memory rec = UpDownVault.CallRecord({
+            account: v,
+            module: LINE,
+            matchId: m,
+            pick: 0,
+            stakeUnits: uint64(stakeCents),
+            priceX100: 190,
+            feeBps: 0,
+            epoch: epoch,
+            state: _lineState(0, s)
+        });
+        UpDownVault.CallRecord memory gRec = UpDownVault.CallRecord({
+            account: g,
+            module: LINE,
+            matchId: m,
+            pick: 0,
+            stakeUnits: uint64(_min(stakeCents + shadowFloat[g] / CENT + 1, 100_000)),
+            priceX100: 190,
+            feeBps: 0,
+            epoch: 0,
+            state: 0
+        });
         UpDownVault.OpenItem[] memory items = new UpDownVault.OpenItem[](2);
-        items[0] = _griefItem(gi, g, m, s, stakeCents + shadowFloat[g] / CENT + 1);
-        items[1] = _griefItem(vi, v, m, s, stakeCents);
+        items[0] = _griefItem(gi, _intent(gRec, s));
+        items[1] = _griefItem(vi, _intent(rec, s));
         UpDownVault.SignedReading[] memory rs = new UpDownVault.SignedReading[](1);
-        rs[0] = _reading(m, s, 600, 0);
+        rs[0] = _signed(m, s, 600, _lead(0));
 
         if (shadowFloat[g] != 0) {
             vm.prank(g);
@@ -362,66 +449,41 @@ contract Handler is Test {
             attacksSucceeded++; // the griefer stopped someone else's call
             return;
         }
-        (,,, uint32 epoch,,,) = vault.accounts(v);
-        UpDownVault.CallRecord memory rec = UpDownVault.CallRecord({
-            account: v,
-            matchId: m,
-            side: 0,
-            stakeUnits: uint64(stakeCents),
-            priceX100: 190,
-            feeBps: 0,
-            entryLead: 0,
-            entrySeq: s,
-            settleAt: 630,
-            epoch: epoch
-        });
         (,, uint256 liab) = _amounts(rec);
-        opens.push(Open({id: vid, rec: rec}));
+        opens.push(Open({id: vid, rec: rec, entryLead: 0}));
         shadowFloat[v] -= stakeCents * CENT;
         shadowOpen[v] += stakeCents * CENT;
         shadowLiability[v] += liab * CENT;
         calls["griefBatch"]++;
     }
 
-    function _griefItem(uint256 i, address a, bytes32 m, uint64 s, uint256 stakeCents)
+    function _min(uint256 a, uint256 b) internal pure returns (uint256) {
+        return a < b ? a : b;
+    }
+
+    function _griefItem(uint256 i, UpDownVault.CallIntent memory it)
         internal
+        view
         returns (UpDownVault.OpenItem memory)
     {
-        if (stakeCents > 100_000) stakeCents = 100_000;
-        UpDownVault.CallIntent memory it = UpDownVault.CallIntent({
-            account: a,
-            matchId: m,
-            side: 0,
-            stake: stakeCents * CENT,
-            length: 30,
-            minPriceX100: 101,
-            maxFeeBps: 500,
-            readingSeen: s,
-            nonce: ++nonce,
-            deadline: uint64(vm.getBlockTimestamp() + 60)
-        });
         return UpDownVault.OpenItem({
             intent: it,
             signature: _sign(deviceKeys[i], vault.hashIntent(it)),
             priceX100: 190,
             feeBps: 0,
-            entry: 0
+            entry: _idx(0)
         });
     }
 
-    function voidCall(uint256 pick, uint256 reasonSeed) external {
+    function voidCall(uint256 pick, uint256 labelSeed) external {
         if (opens.length == 0) return;
         uint256 k = pick % opens.length;
         Open memory o = opens[k];
         UpDownVault.VoidItem[] memory items = new UpDownVault.VoidItem[](1);
-        items[0] = UpDownVault.VoidItem({id: o.id, call: o.rec, reason: uint8(_bound(reasonSeed, 1, 8))});
+        items[0] = UpDownVault.VoidItem({id: o.id, call: o.rec, label: bytes32(labelSeed | 1)});
         vm.prank(operator);
         vault.voidCalls(items);
-        (,, uint256 liab) = _amounts(o.rec);
-        address a = o.rec.account;
-        shadowOpen[a] -= uint256(o.rec.stakeUnits) * CENT;
-        shadowLiability[a] -= liab * CENT;
-        shadowFloat[a] += uint256(o.rec.stakeUnits) * CENT;
+        _book(o, 3);
         _remove(k);
         calls["void"]++;
     }
@@ -535,23 +597,33 @@ contract Handler is Test {
         calls["attackWithdrawHouse"]++;
     }
 
-    /// The operator settles an open call with its record altered in the house's favour. Must fail.
-    function attackForgedSettle(uint256 pick, uint256 field) external {
+    /// The operator settles an open call with its record altered in the house's favour, or under the other
+    /// module (which would decide it by different rules). Must fail.
+    function attackForgedSettle(uint256 pick, uint256 field, uint256 toyOutcome) external {
         if (opens.length == 0) return;
         Open memory o = opens[pick % opens.length];
-        UpDownVault.CallRecord memory r = o.rec;
-        uint256 f = field % 4;
+        Open memory forged = Open({id: o.id, rec: o.rec, entryLead: o.entryLead});
+        UpDownVault.CallRecord memory r = UpDownVault.CallRecord({
+            account: o.rec.account,
+            module: o.rec.module,
+            matchId: o.rec.matchId,
+            pick: o.rec.pick,
+            stakeUnits: o.rec.stakeUnits,
+            priceX100: o.rec.priceX100,
+            feeBps: o.rec.feeBps,
+            epoch: o.rec.epoch,
+            state: o.rec.state
+        });
+        uint256 f = field % 5;
         if (f == 0) r.priceX100 = r.priceX100 == 101 ? 102 : 101;
-        else if (f == 1) r.side = 1 - r.side;
-        else if (f == 2) r.entryLead = r.entryLead + 1;
-        else r.account = admin;
-        uint64 s = nextSeq[r.matchId];
-        nextSeq[r.matchId] = s + 2;
-        UpDownVault.SignedReading[] memory rs = new UpDownVault.SignedReading[](2);
-        rs[0] = _reading(r.matchId, s, int32(int64(r.settleAt)) - 1, 0);
-        rs[1] = _reading(r.matchId, s + 1, int32(int64(r.settleAt)), 1);
+        else if (f == 1) r.pick = r.pick ^ 1;
+        else if (f == 2) r.state = bytes32(uint256(r.state) ^ 1);
+        else if (f == 3) r.account = admin;
+        else r.module = r.module == LINE ? TOY : LINE;
+        forged.rec = r;
+        (UpDownVault.SignedReading[] memory rs, uint256[] memory idx,) = _evidence(forged, 1, 0, toyOutcome);
         UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: o.id, call: r, prev: 0, settle: 1});
+        items[0] = UpDownVault.SettleItem({id: o.id, call: r, evidence: idx});
         vm.prank(operator);
         try vault.settleCalls(items, rs) {
             attacksSucceeded++;
