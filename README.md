@@ -20,10 +20,18 @@ Foundry 1.0, solc 0.8.28 (`via_ir`, optimizer 10,000 runs), EVM `cancun`. `forge
 
 ## Deployments
 
-**BSC testnet (chain 97)**, deployed 2026-11-26. This is a test deployment for sharing, not the launch contract.
-It is **v1**: no rule modules, the v1 signed messages (EIP-712 version `1`) and A-15 not fixed (see
-[AUDIT.md](AUDIT.md)). v2 needs a fresh deploy (`./script/deploy-testnet.sh` now deploys `LineModule` and the v2
-vault with a 10.00x price ceiling).
+**BSC testnet (chain 97), v2**, deployed 2026-12-02 from `ea62082`, on the same test USDT. This is the one to test
+the operator and oracle signer against. Record: [deployments/bsc-testnet-v2.json](deployments/bsc-testnet-v2.json).
+
+| Contract | Address | Source on Sourcify |
+|---|---|---|
+| UpDownVault (v2) | [`0xAed0C5B61005039BF60b98c86A84B961822c6E92`](https://testnet.bscscan.com/address/0xAed0C5B61005039BF60b98c86A84B961822c6E92) | [exact match](https://repo.sourcify.dev/97/0xAed0C5B61005039BF60b98c86A84B961822c6E92) |
+| LineModule (module 1; caps 20 s, 3 readings) | [`0x75908873836bc2eD202A18f3aC949E7123DAF9e5`](https://testnet.bscscan.com/address/0x75908873836bc2eD202A18f3aC949E7123DAF9e5) | [exact match](https://repo.sourcify.dev/97/0x75908873836bc2eD202A18f3aC949E7123DAF9e5) |
+
+Roles as for v1 below. The fee ceiling starts at 0 until the admin sets it.
+
+**BSC testnet (chain 97), v1**, deployed 2026-11-26: the first sharing deploy, kept for the record. It is **v1**: no
+rule modules, the v1 signed messages (EIP-712 version `1`) and A-15 not fixed (see [AUDIT.md](AUDIT.md)).
 
 | Contract | Address and verified source on BscScan | Also on Sourcify |
 |---|---|---|

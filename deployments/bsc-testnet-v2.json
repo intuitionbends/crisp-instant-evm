@@ -1,0 +1,37 @@
+{
+  "network": "BSC testnet",
+  "chainId": 97,
+  "version": "v2 (rule modules, EIP-712 version 2)",
+  "deployedAt": "2026-12-02",
+  "sourceCommit": "ea62082",
+  "deployer": "0x599db79A2f192A14bfef857462025014305AB33c",
+  "contracts": {
+    "LineModule": {
+      "address": "0x75908873836bc2eD202A18f3aC949E7123DAF9e5",
+      "creationTx": "0xa70452789e4fff09f8eb25e5ad7e4e58f7acf2a7aead0ae99582e51e0a4074cb",
+      "block": 146100318,
+      "caps": { "maxLateSeconds": 20, "maxEntryLagReadings": 3 },
+      "codehash": "0x639b6b518483096cf87aa98a1e813de14a7d1b10f73f9979413f8e2c23cd2963",
+      "sourcify": "exact_match"
+    },
+    "UpDownVault": {
+      "address": "0xAed0C5B61005039BF60b98c86A84B961822c6E92",
+      "creationTx": "0x3dea62939d7676be8b590e47b18b87b1244a3032ee1fa0e09b636e8c1028902d",
+      "block": 146100326,
+      "modules": { "1": "LineModule" },
+      "sourcify": "exact_match"
+    },
+    "TestUSDT": {
+      "address": "0x6e1A88AD2cD18f3dA0f79FF14D20D939f8b74570",
+      "note": "The same test USDT as the v1 deploy. Anyone may mint."
+    }
+  },
+  "roles": {
+    "admin": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "guardian": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "feeRecipient": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "operator": "0xD97d8C0451FCC2ef4078cdE3628fCd3Aa12220bF",
+    "oracle": "0x9596702B27dD4b8F126c21383e298363410e9487"
+  },
+  "settings": { "unit": "1e16 (one cent)", "feeLimitBps": 500, "feeBpsAtDeploy": 0, "maxPriceX100": 1000, "silenceSeconds": 21600, "dayOffsetSeconds": 28800, "keyChangeDelay": 86400, "moduleGasLimit": 200000 }
+}
