@@ -46,8 +46,6 @@ contract DeployUpDownVault is Script {
         });
     }
 
-    /// Module 1's caps on what a player may sign for: a settle reading at most 120 seconds late, an entry at most 10
-    /// readings after the one the player saw. Each game signs its own values within them (Dota 20 s, F1 3 s).
     /// Module 1's caps: the largest a signed call may say. Dota's lateness limit is 20 s (F1's 3 s) and both take
     /// an entry at most 3 readings after the one seen, so nothing above that can be signed even by mistake.
     uint32 internal constant LINE_MAX_LATE = 20;
