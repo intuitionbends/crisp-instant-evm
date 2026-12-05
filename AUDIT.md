@@ -8,6 +8,11 @@ replace the independent audit the plan requires before mainnet.
 > in full (unit, hostile-module, fuzz and invariant runs, and Slither), but it has not had a second line-by-line
 > review. See "v2: rule modules" at the end. A-15 was found in v2's deep invariant run. The bug it fixes is also in v1,
 > and so in the testnet deployment.
+>
+> **v3 (5 December 2026)** is v2 renamed to the Instant Markets glossary: `UpDownVault` is now `InstantVault`,
+> `LineModule` is `UpDownModule`, a call is a trade, an intent an order, a float a balance. Nothing else changed. The
+> findings below keep the names of the code they reviewed; "v3: names only" at the end maps every name and says how
+> the rename was checked.
 
 - **Source reviewed:** `src/UpDownVault.sol`, SHA-256 `60692fc76295dd2f…` after the fixes and the key rotation below.
   This is the source as first committed, in `e047d95`.
@@ -333,10 +338,12 @@ exercised, not merely passing.
    ERC-1271 path end to end.
 3. Decide A-05. v2 proves `late_tick` through module 1; other void reasons still rest on the operator.
 4. Deploy with `keyChangeDelay` = 24 hours (chosen), and have monitoring page someone on every `KeyChangeProposed`
-   (A-06). Reconsider 48 hours once the house pool and floats are large.
-5. Make the chain sink and the reconciler read `CallRejected` and `CallSkipped` (A-01, A-02).
+   (A-06). Reconsider 48 hours once the house pool and balances are large.
+5. Make the chain sink and the reconciler read `OrderRejected` and `TradeSkipped` (v2's `CallRejected` and
+   `CallSkipped`; A-01, A-02).
 6. Optionally, a second static analyser (Aderyn) alongside Slither.
-7. A line-by-line review of v2's module code: the registry, `_callModule`, `_moduleOpen`, `_moduleDecide`, `LineModule`.
+7. A line-by-line review of v2's module code (unchanged in v3): the registry, `_callModule`, `_moduleOpen`,
+   `_moduleDecide`, `UpDownModule` (v2's `LineModule`).
 
 ## v2: rule modules
 
@@ -356,3 +363,58 @@ The v2 invariant handler drives two modules (module 1 and a toy that returns eve
 the v1 attacks. Forged settles include switching a call's module. Results: 2,000 runs × 150 calls with all 5
 invariants holding (after A-15), and every fuzz test at 20,000 runs.
 
+## v3: names only
+
+On 5 December 2026, before any mainnet deploy, v2 was renamed to the glossary the whole system now uses (Instant
+Markets; agreed 3 December 2026). Names on chain are frozen once a vault is deployed: the contract's name, the
+EIP-712 domain every permission and order is signed under, and the events the chain sink reads. So the rename came
+first. No check, order of checks, arithmetic, storage layout or refusal number changed.
+
+| Kind | v2 | v3 |
+|---|---|---|
+| Contracts | `UpDownVault`, `LineModule`, `DeployUpDownVault` | `InstantVault`, `UpDownModule`, `DeployInstantVault` |
+| EIP-712 domain | `UpDownVault`, version `2` | `InstantVault`, version `3` |
+| Signed types | `CallIntent(account, module, matchId, pick, …)` | `Order(wallet, module, marketId, side, …)` |
+| | `Permission(account, deviceKey, floatCap, perCallMax, …)` | `Permission(wallet, sessionKey, balanceCap, perTradeMax, …)` |
+| | `Reading(matchId, seq, clock, data)` | `Reading(marketId, seq, clock, line)` |
+| Structs | `OpenItem` (`intent`), `CallRecord`, `Account` (`float`) | `Fill` (`order`), `TradeRecord`, `Player` (`balance`) |
+| | `SettleItem.call`, `VoidItem.call`, `VoidItem.label` | `SettleItem.trade`, `VoidItem.trade`, `VoidItem.reason` |
+| Functions | `fill`, `recall`, `openCalls`, `settleCalls`, `voidCalls` | `deposit`, `withdraw`, `openTrades`, `settleTrades`, `voidTrades` |
+| | `hashIntent`, `hashCall`, `floatOf`, `accounts`, `calls` | `hashOrder`, `hashTrade`, `balanceOf`, `players`, `trades` |
+| Events | `Filled`, `Recalled` | `Deposited`, `Withdrawn` |
+| | `CallOpened`, `CallSettled`, `CallVoided` (`label`) | `TradeOpened`, `TradeSettled`, `TradeVoided` (`reason`) |
+| | `CallRejected`, `CallSkipped` | `OrderRejected`, `TradeSkipped` |
+| Errors | `OverFloatCap`, `InsufficientFloat` | `OverBalanceCap`, `InsufficientBalance` |
+| `Refusal` (numbers kept) | 4 `OverPerCallMax`, 8 `FloatShort`, 15 `WrongMatch` | 4 `OverPerTradeMax`, 8 `BalanceShort`, 15 `WrongMarket` |
+| | 18 `UnknownCall`, 19 `StaleCall`, 22 `BadVoidLabel` | 18 `UnknownTrade`, 19 `StaleTrade`, 22 `BadVoidReason` |
+| `Outcome` (numbers kept) | 3 `Level` | 3 `Tied` |
+| Constants | `CALL_INTENT_TYPEHASH`, `MAX_READINGS_PER_CALL` | `ORDER_TYPEHASH`, `MAX_READINGS_PER_TRADE` |
+| Module 1 | codes `BAD_PICK` (1), `BAD_DATA` (7); `readLead`, `encodeLead` | codes `BAD_SIDE` (1), `BAD_LINE` (7); `readLine`, `encodeLine` |
+| | terms `(length, readingSeen, entryLag, maxLate)` | terms `(duration, quotedSeq, entryLag, maxLate)`, the same bytes |
+| | `open`/`decide(matchId, pick, …)`, answer `voidLabel` | `open`/`decide(marketId, side, …)`, answer `voidReason` |
+
+Unchanged names: `authorise`, `exit`, `revoke`, the admin, key-rotation and module functions, `Authorised`,
+`Revoked`, `Exited`, every other error, `Refusal` and `Outcome` value, and the void reason `late_tick`. The rule
+module's `open` and `decide` keep their selectors, since only parameter names changed.
+
+How the rename was checked:
+
+- **Source.** The three contracts, with comments removed, were compared token by token against v2 with the map above
+  applied. Every remaining difference is a local variable name, the three type strings, the domain name or the
+  version. The token counts are identical (7,630 in the vault, 1,151 in module 1, 103 in `RuleModule.sol`).
+- **Tests.** All 238 pass, the same tests renamed: unit, hostile-module, key-rotation, audit, parity, fuzz and the 5
+  invariants. Four test key labels changed (`aliceDevice`, `bobDevice`, `eveDevice` and the handler's `device`
+  prefix became `aliceSession`, `bobSession`, `eveSession` and `session`), which only changes the derived test keys.
+- **Signatures.** The `test/fixtures/` JSON was rewritten for v3 and signed again with `cast wallet sign --data`
+  (alloy's EIP-712); the vault's three digests recover the signer.
+- **Gas.** Per extra trade in a batch, open is 1 gas cheaper and settle 20 to 23 gas dearer. Batch totals move by
+  about −540 (open) and +850 (settle), because renamed functions have new selectors and the dispatcher compares
+  selectors in numeric order: `openTrades` sorts 24 places earlier than `openCalls`, `settleTrades` 40 places later
+  than `settleCalls`, and the module's `decide` one place later. Figures are in the README.
+- **Size.** 22,978 bytes of runtime code (v2: 23,018); module 1 3,729 bytes, as in v2.
+- **A real Kernel account.** `test/fork/run.sh` deploys v3 on a local copy of BSC mainnet and runs a Kernel 0.3.1
+  account (Predict's ECDSA validator) through a v3 permission, deposit, fill, a won settle, a void, a proven
+  `late_tick` void and a withdrawal, with real USDT. Every check passes.
+
+The findings above stand as written, under their v2 names. A-05 (the operator can void or hold a trade after it
+knows the result) is still open.

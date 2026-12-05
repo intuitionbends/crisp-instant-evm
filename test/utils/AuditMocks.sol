@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity 0.8.28;
 
-import {UpDownVault} from "../../src/UpDownVault.sol";
+import {InstantVault} from "../../src/InstantVault.sol";
 
-/// @notice An account whose isValidSignature answers with a megabyte of data.
+/// @notice An wallet whose isValidSignature answers with a megabyte of data.
 contract ReturnBombAccount {
     fallback() external {
         assembly {
@@ -12,14 +12,14 @@ contract ReturnBombAccount {
     }
 }
 
-/// @notice An account whose isValidSignature burns all the gas it is given.
+/// @notice An wallet whose isValidSignature burns all the gas it is given.
 contract GasBurnAccount {
     fallback() external {
         while (true) {}
     }
 }
 
-/// @notice An account that says yes to every signature.
+/// @notice An wallet that says yes to every signature.
 contract YesAccount {
     function isValidSignature(bytes32, bytes calldata) external pure returns (bytes4) {
         return 0x1626ba7e;
@@ -117,9 +117,9 @@ contract HookToken {
     }
 }
 
-/// @notice A player account that tries to re-enter `recall` or `exit` whenever it receives the token.
+/// @notice A player wallet that tries to re-enter `withdraw` or `exit` whenever it receives the token.
 contract ReentrantPlayer {
-    UpDownVault public vault;
+    InstantVault public vault;
     address public owner;
 
     constructor(address owner_) {
@@ -133,11 +133,11 @@ contract ReentrantPlayer {
         return ecrecover(hash, v, r, s) == owner ? bytes4(0x1626ba7e) : bytes4(0xffffffff);
     }
 
-    uint8 public mode; // 1 = recall again, 2 = exit again
+    uint8 public mode; // 1 = withdraw again, 2 = exit again
     uint256 public reentries;
     uint256 public reentrySucceeded;
 
-    function setVault(UpDownVault v) external {
+    function setVault(InstantVault v) external {
         vault = v;
     }
 
@@ -149,8 +149,8 @@ contract ReentrantPlayer {
         HookToken(token).approve(spender, type(uint256).max);
     }
 
-    function recall(uint256 amount) external {
-        vault.recall(address(this), amount);
+    function withdraw(uint256 amount) external {
+        vault.withdraw(address(this), amount);
     }
 
     function exit() external {
@@ -161,7 +161,7 @@ contract ReentrantPlayer {
         if (reentries != 0) return;
         reentries++;
         if (mode == 1) {
-            try vault.recall(address(this), type(uint256).max) {
+            try vault.withdraw(address(this), type(uint256).max) {
                 reentrySucceeded++;
             } catch {}
         } else if (mode == 2) {

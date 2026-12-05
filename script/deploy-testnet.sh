@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploys LineModule and UpDownVault v2 to BSC testnet (chain 97) from the deployer keystore, on the test USDT
+# Deploys UpDownModule and InstantVault v3 to BSC testnet (chain 97) from the deployer keystore, on the test USDT
 # already deployed (anyone can mint it). Unset TEST_TOKEN below to deploy a fresh one.
 # Run from the repository root:  ./script/deploy-testnet.sh
 # It asks for the deployer keystore's password. Only public addresses are in this file.
@@ -19,7 +19,7 @@ export TEST_TOKEN=0x6e1A88AD2cD18f3dA0f79FF14D20D939f8b74570
 
 echo "Deployer balance: $(cast balance "$DEPLOYER" --ether --rpc-url "$RPC") tBNB"
 
-forge script script/DeployUpDownVault.s.sol \
+forge script script/DeployInstantVault.s.sol \
   --rpc-url "$RPC" \
   --keystore "$KEYSTORE" \
   --sender "$DEPLOYER" \

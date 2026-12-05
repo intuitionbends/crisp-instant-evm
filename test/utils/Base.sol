@@ -2,25 +2,25 @@
 pragma solidity 0.8.28;
 
 import {Test, Vm} from "forge-std/Test.sol";
-import {UpDownVault} from "../../src/UpDownVault.sol";
+import {InstantVault} from "../../src/InstantVault.sol";
 import {Reading, Outcome} from "../../src/RuleModule.sol";
-import {LineModule} from "../../src/modules/LineModule.sol";
+import {UpDownModule} from "../../src/modules/UpDownModule.sol";
 import {MockUSDT, MockSmartAccount} from "./Mocks.sol";
 
 /// @notice Shared fixture: a vault on a mock 18-decimal USDT with module 1 (the line game) registered at deploy, an
-///         EOA player and a smart-account player, each with a device key, and helpers that sign permissions, intents
+///         EOA player and a smart-wallet player, each with a session key, and helpers that sign permissions, orders
 ///         and readings with Foundry's local keys.
 abstract contract Base is Test {
-    uint32 internal constant LINE = 1; // module id of the line game
+    uint32 internal constant UPDOWN = 1; // module id of the line game
     uint32 internal constant LATE = 20; // the lateness limit players sign for (Dota's)
     uint32 internal constant LAG = 3; // the entry lag players sign for
     uint256 internal constant CENT = 1e16;
     uint256 internal constant USDT = 1e18;
-    bytes32 internal constant MATCH = keccak256("dota:8123456789");
-    bytes32 internal constant OTHER_MATCH = keccak256("dota:8000000001");
+    bytes32 internal constant MARKET = keccak256("dota:8123456789");
+    bytes32 internal constant OTHER_MARKET = keccak256("dota:8000000001");
 
-    UpDownVault internal vault;
-    LineModule internal line;
+    InstantVault internal vault;
+    UpDownModule internal updown;
     MockUSDT internal usdt;
 
     address internal admin = makeAddr("admin");
@@ -33,21 +33,21 @@ abstract contract Base is Test {
     // An ordinary wallet player.
     uint256 internal aliceKey;
     address internal alice;
-    uint256 internal aliceDeviceKey;
-    address internal aliceDevice;
+    uint256 internal aliceSessionKey;
+    address internal aliceSession;
 
-    // A smart-account player (ERC-1271), owned by bobOwner.
+    // A smart-wallet player (ERC-1271), owned by bobOwner.
     uint256 internal bobOwnerKey;
     address internal bobOwner;
     address internal bob;
-    uint256 internal bobDeviceKey;
-    address internal bobDevice;
+    uint256 internal bobSessionKey;
+    address internal bobSession;
 
     uint64 internal seq = 100; // next reading sequence number
-    uint256 internal intentNonce;
+    uint256 internal orderNonce;
 
-    function _config() internal view virtual returns (UpDownVault.Config memory c) {
-        c = UpDownVault.Config({
+    function _config() internal view virtual returns (InstantVault.Config memory c) {
+        c = InstantVault.Config({
             token: address(usdt),
             admin: admin,
             operator: operator,
@@ -67,11 +67,11 @@ abstract contract Base is Test {
 
     function _modules() internal virtual returns (address[] memory m) {
         m = new address[](1);
-        m[0] = address(line);
+        m[0] = address(updown);
     }
 
-    function _newVault(UpDownVault.Config memory c) internal returns (UpDownVault) {
-        return new UpDownVault(c, _modules());
+    function _newVault(InstantVault.Config memory c) internal returns (InstantVault) {
+        return new InstantVault(c, _modules());
     }
 
     function setUp() public virtual {
@@ -79,12 +79,12 @@ abstract contract Base is Test {
         usdt = new MockUSDT();
         (oracle, oracleKey) = makeAddrAndKey("oracle");
         (alice, aliceKey) = makeAddrAndKey("alice");
-        (aliceDevice, aliceDeviceKey) = makeAddrAndKey("aliceDevice");
+        (aliceSession, aliceSessionKey) = makeAddrAndKey("aliceSession");
         (bobOwner, bobOwnerKey) = makeAddrAndKey("bobOwner");
-        (bobDevice, bobDeviceKey) = makeAddrAndKey("bobDevice");
+        (bobSession, bobSessionKey) = makeAddrAndKey("bobSession");
         bob = address(new MockSmartAccount(bobOwner));
 
-        line = new LineModule(120, 10);
+        updown = new UpDownModule(120, 10);
         vault = _newVault(_config());
 
         usdt.mint(admin, 1_000_000 * USDT);
@@ -109,81 +109,81 @@ abstract contract Base is Test {
         return abi.encodePacked(r, s, v);
     }
 
-    function _permission(address account, address device, uint64 nonce)
+    function _permission(address wallet, address session, uint64 nonce)
         internal
         view
-        returns (UpDownVault.Permission memory)
+        returns (InstantVault.Permission memory)
     {
-        return UpDownVault.Permission({
-            account: account,
-            deviceKey: device,
-            floatCap: 1_000 * USDT,
-            perCallMax: 100 * USDT,
+        return InstantVault.Permission({
+            wallet: wallet,
+            sessionKey: session,
+            balanceCap: 1_000 * USDT,
+            perTradeMax: 100 * USDT,
             dailyLossLimit: 500 * USDT,
             validUntil: uint64(block.timestamp + 30 days),
             nonce: nonce
         });
     }
 
-    function _authorise(UpDownVault.Permission memory p, uint256 signerKey) internal {
+    function _authorise(InstantVault.Permission memory p, uint256 signerKey) internal {
         bytes memory sig = _sign(signerKey, vault.hashPermission(p));
         vm.prank(operator);
         vault.authorise(p, sig);
     }
 
     function _authoriseDefaults() internal {
-        _authorise(_permission(alice, aliceDevice, 1), aliceKey);
-        _authorise(_permission(bob, bobDevice, 1), bobOwnerKey);
+        _authorise(_permission(alice, aliceSession, 1), aliceKey);
+        _authorise(_permission(bob, bobSession, 1), bobOwnerKey);
     }
 
-    function _fill(address account, address device, uint256 amount) internal {
+    function _deposit(address wallet, address session, uint256 amount) internal {
         vm.prank(operator);
-        vault.fill(account, device, amount);
+        vault.deposit(wallet, session, amount);
     }
 
-    function _lead(int64 lead) internal pure returns (bytes32) {
-        return bytes32(uint256(int256(lead)));
+    function _line(int64 line) internal pure returns (bytes32) {
+        return bytes32(uint256(int256(line)));
     }
 
-    function _reading(bytes32 matchId, uint64 s, int32 clock, int64 lead)
+    function _reading(bytes32 marketId, uint64 s, int32 clock, int64 line)
         internal
         view
-        returns (UpDownVault.SignedReading memory)
+        returns (InstantVault.SignedReading memory)
     {
-        Reading memory r = Reading({matchId: matchId, seq: s, clock: int64(clock), data: _lead(lead)});
-        return UpDownVault.SignedReading({reading: r, signature: _sign(oracleKey, vault.hashReading(r))});
+        Reading memory r = Reading({marketId: marketId, seq: s, clock: int64(clock), line: _line(line)});
+        return InstantVault.SignedReading({reading: r, signature: _sign(oracleKey, vault.hashReading(r))});
     }
 
-    /// Module 1's terms, encoded here rather than by calling the module, so building an intent makes no call.
-    function _terms(uint32 length, uint64 readingSeen, uint32 entryLag, uint32 maxLate)
+    /// Module 1's terms, encoded here rather than by calling the module, so building an order makes no call.
+    function _terms(uint32 duration, uint64 quotedSeq, uint32 entryLag, uint32 maxLate)
         internal
         pure
         returns (bytes memory)
     {
-        return abi.encode(length, readingSeen, entryLag, maxLate);
+        return abi.encode(duration, quotedSeq, entryLag, maxLate);
     }
 
-    function _intent(address account, uint8 side, uint256 stake, uint32 length)
+    function _order(address wallet, uint8 side, uint256 stake, uint32 duration)
         internal
-        returns (UpDownVault.CallIntent memory)
+        returns (InstantVault.Order memory)
     {
-        return UpDownVault.CallIntent({
-            account: account,
-            module: LINE,
-            matchId: MATCH,
-            pick: side,
+        return InstantVault.Order({
+            wallet: wallet,
+            module: UPDOWN,
+            marketId: MARKET,
+            side: side,
             stake: stake,
             minPriceX100: 101,
             maxFeeBps: 500,
-            terms: _terms(length, seq, LAG, LATE),
-            nonce: ++intentNonce,
+            terms: _terms(duration, seq, LAG, LATE),
+            nonce: ++orderNonce,
             deadline: uint64(block.timestamp + 60)
         });
     }
 
     /// The reading the player saw, read back out of module 1's terms.
-    function _seen(UpDownVault.CallIntent memory it) internal pure returns (uint64 seen) {
-        (, seen,,) = abi.decode(it.terms, (uint32, uint64, uint32, uint32));
+    function _quotedSeq(InstantVault.Order memory it) internal pure returns (uint64 quotedSeq) {
+        (, quotedSeq,,) = abi.decode(it.terms, (uint32, uint64, uint32, uint32));
     }
 
     function _idx(uint256 i) internal pure returns (uint256[] memory a) {
@@ -197,202 +197,202 @@ abstract contract Base is Test {
         a[1] = j;
     }
 
-    function _item(UpDownVault.CallIntent memory it, uint256 deviceKey, uint16 price, uint16 feeBps, uint256 entry)
+    function _fill(InstantVault.Order memory it, uint256 sessionKey, uint16 price, uint16 feeBps, uint256 entry)
         internal
         view
-        returns (UpDownVault.OpenItem memory)
+        returns (InstantVault.Fill memory)
     {
-        return UpDownVault.OpenItem({
-            intent: it,
-            signature: _sign(deviceKey, vault.hashIntent(it)),
+        return InstantVault.Fill({
+            order: it,
+            signature: _sign(sessionKey, vault.hashOrder(it)),
             priceX100: price,
             feeBps: feeBps,
             entry: _idx(entry)
         });
     }
 
-    function _one(UpDownVault.OpenItem memory o) internal pure returns (UpDownVault.OpenItem[] memory a) {
-        a = new UpDownVault.OpenItem[](1);
+    function _one(InstantVault.Fill memory o) internal pure returns (InstantVault.Fill[] memory a) {
+        a = new InstantVault.Fill[](1);
         a[0] = o;
     }
 
-    function _one(UpDownVault.SignedReading memory r) internal pure returns (UpDownVault.SignedReading[] memory a) {
-        a = new UpDownVault.SignedReading[](1);
+    function _one(InstantVault.SignedReading memory r) internal pure returns (InstantVault.SignedReading[] memory a) {
+        a = new InstantVault.SignedReading[](1);
         a[0] = r;
     }
 
-    function _two(UpDownVault.SignedReading memory r0, UpDownVault.SignedReading memory r1)
+    function _two(InstantVault.SignedReading memory r0, InstantVault.SignedReading memory r1)
         internal
         pure
-        returns (UpDownVault.SignedReading[] memory a)
+        returns (InstantVault.SignedReading[] memory a)
     {
-        a = new UpDownVault.SignedReading[](2);
+        a = new InstantVault.SignedReading[](2);
         a[0] = r0;
         a[1] = r1;
     }
 
     /// Module 1's state, packed as the module packs it.
-    function _state(int64 lead, uint64 s, int64 settleAt, uint32 maxLate) internal pure returns (bytes32) {
+    function _state(int64 line, uint64 s, int64 settleAt, uint32 maxLate) internal pure returns (bytes32) {
         return bytes32(
-            uint256(uint64(lead)) | (uint256(s) << 64) | (uint256(uint64(settleAt)) << 128) | (uint256(maxLate) << 192)
+            uint256(uint64(line)) | (uint256(s) << 64) | (uint256(uint64(settleAt)) << 128) | (uint256(maxLate) << 192)
         );
     }
 
-    function _record(UpDownVault.OpenItem memory o, Reading memory entry, uint32 epoch)
+    function _record(InstantVault.Fill memory o, Reading memory entry, uint32 epoch)
         internal
         pure
-        returns (UpDownVault.CallRecord memory)
+        returns (InstantVault.TradeRecord memory)
     {
-        (uint32 length,,, uint32 maxLate) = abi.decode(o.intent.terms, (uint32, uint64, uint32, uint32));
-        int64 lead = int64(int256(uint256(entry.data)));
-        return UpDownVault.CallRecord({
-            account: o.intent.account,
-            module: o.intent.module,
-            matchId: o.intent.matchId,
-            pick: o.intent.pick,
-            stakeUnits: uint64(o.intent.stake / CENT),
+        (uint32 duration,,, uint32 maxLate) = abi.decode(o.order.terms, (uint32, uint64, uint32, uint32));
+        int64 line = int64(int256(uint256(entry.line)));
+        return InstantVault.TradeRecord({
+            wallet: o.order.wallet,
+            module: o.order.module,
+            marketId: o.order.marketId,
+            side: o.order.side,
+            stakeUnits: uint64(o.order.stake / CENT),
             priceX100: o.priceX100,
             feeBps: o.feeBps,
             epoch: epoch,
-            state: _state(lead, entry.seq, entry.clock + int64(uint64(length)), maxLate)
+            state: _state(line, entry.seq, entry.clock + int64(uint64(duration)), maxLate)
         });
     }
 
-    /// An open call: its id and record, and module 1's state read back out of the record.
+    /// An open trade: its id and record, and module 1's state read back out of the record.
     struct Opened {
         bytes32 id;
-        UpDownVault.CallRecord rec;
-        int64 entryLead;
+        InstantVault.TradeRecord rec;
+        int64 entryLine;
         uint64 entrySeq;
         int64 settleAt;
     }
 
-    function _opened(bytes32 id, UpDownVault.CallRecord memory rec) internal pure returns (Opened memory c) {
+    function _opened(bytes32 id, InstantVault.TradeRecord memory rec) internal pure returns (Opened memory c) {
         uint256 st = uint256(rec.state);
         c = Opened({
             id: id,
             rec: rec,
-            entryLead: int64(uint64(st)),
+            entryLine: int64(uint64(st)),
             entrySeq: uint64(st >> 64),
             settleAt: int64(uint64(st >> 128))
         });
     }
 
-    /// Opens one call at entry clock 600 on a fresh reading with `entryLead`; returns its id and record.
+    /// Opens one trade at entry clock 600 on a fresh reading with `entryLine`; returns its id and record.
     function _openOne(
-        address account,
-        uint256 deviceKey,
+        address wallet,
+        uint256 sessionKey,
         uint8 side,
         uint256 stake,
         uint16 price,
         uint16 feeBps,
-        int64 entryLead
+        int64 entryLine
     ) internal returns (Opened memory r) {
-        UpDownVault.SignedReading memory entry = _reading(MATCH, seq, 600, entryLead);
-        UpDownVault.OpenItem memory o = _item(_intent(account, side, stake, 30), deviceKey, price, feeBps, 0);
-        (,,, uint32 epoch,,,) = vault.accounts(account);
+        InstantVault.SignedReading memory entry = _reading(MARKET, seq, 600, entryLine);
+        InstantVault.Fill memory o = _fill(_order(wallet, side, stake, 30), sessionKey, price, feeBps, 0);
+        (,,, uint32 epoch,,,) = vault.players(wallet);
         vm.prank(operator);
-        vault.openCalls(_one(o), _one(entry));
+        vault.openTrades(_one(o), _one(entry));
         seq += 1;
-        r = _opened(vault.hashIntent(o.intent), _record(o, entry.reading, epoch));
+        r = _opened(vault.hashOrder(o.order), _record(o, entry.reading, epoch));
     }
 
-    /// Settles `c` on a reading pair straddling its settle time, the settle reading `lead`.
-    function _settleOne(Opened memory c, int64 lead) internal {
-        _settleAt(c, lead, int32(c.settleAt) - 1, int32(c.settleAt));
+    /// Settles `c` on a reading pair straddling its settle time, the settle reading `line`.
+    function _settleOne(Opened memory c, int64 line) internal {
+        _settleAt(c, line, int32(c.settleAt) - 1, int32(c.settleAt));
     }
 
-    function _settleItem(Opened memory c) internal pure returns (UpDownVault.SettleItem[] memory items) {
-        items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, evidence: _idx(0, 1)});
+    function _settleItem(Opened memory c) internal pure returns (InstantVault.SettleItem[] memory items) {
+        items = new InstantVault.SettleItem[](1);
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
     }
 
-    function _settleAt(Opened memory c, int64 lead, int32 prevClock, int32 settleClock) internal {
-        UpDownVault.SignedReading memory p = _reading(c.rec.matchId, seq, prevClock, c.entryLead);
-        UpDownVault.SignedReading memory q = _reading(c.rec.matchId, seq + 1, settleClock, lead);
+    function _settleAt(Opened memory c, int64 line, int32 prevClock, int32 settleClock) internal {
+        InstantVault.SignedReading memory p = _reading(c.rec.marketId, seq, prevClock, c.entryLine);
+        InstantVault.SignedReading memory q = _reading(c.rec.marketId, seq + 1, settleClock, line);
         seq += 2;
-        UpDownVault.SettleItem[] memory items = _settleItem(c);
+        InstantVault.SettleItem[] memory items = _settleItem(c);
         vm.prank(operator);
-        vault.settleCalls(items, _two(p, q));
+        vault.settleTrades(items, _two(p, q));
     }
 
     // ------------------------------------------------------------------------------------- batch outcomes
 
-    /// Finds the CallRejected or CallSkipped event for `id` among recorded logs.
+    /// Finds the OrderRejected or TradeSkipped event for `id` among recorded logs.
     function _eventFor(Vm.Log[] memory logs, bytes32 topic0, bytes32 id)
         internal
         pure
-        returns (bool found, uint256 index, UpDownVault.Refusal why)
+        returns (bool found, uint256 index, InstantVault.Refusal why)
     {
         (found, index, why,) = _eventWithCode(logs, topic0, id);
     }
 
-    /// The same, with a CallRejected's module code.
+    /// The same, with a OrderRejected's module code.
     function _eventWithCode(Vm.Log[] memory logs, bytes32 topic0, bytes32 id)
         internal
         pure
-        returns (bool found, uint256 index, UpDownVault.Refusal why, uint16 code)
+        returns (bool found, uint256 index, InstantVault.Refusal why, uint16 code)
     {
         for (uint256 k; k < logs.length; ++k) {
             if (logs[k].topics.length > 1 && logs[k].topics[0] == topic0 && logs[k].topics[1] == id) {
-                if (topic0 == UpDownVault.CallRejected.selector) {
-                    (index, why, code) = abi.decode(logs[k].data, (uint256, UpDownVault.Refusal, uint16));
+                if (topic0 == InstantVault.OrderRejected.selector) {
+                    (index, why, code) = abi.decode(logs[k].data, (uint256, InstantVault.Refusal, uint16));
                 } else {
-                    (index, why) = abi.decode(logs[k].data, (uint256, UpDownVault.Refusal));
+                    (index, why) = abi.decode(logs[k].data, (uint256, InstantVault.Refusal));
                 }
                 return (true, index, why, code);
             }
         }
     }
 
-    /// Opens a batch and asserts item `index` (call `id`) was rejected for `why`, leaving its account and the
+    /// Opens a batch and asserts item `index` (trade `id`) was rejected for `why`, leaving its player and the
     /// house as they were.
     function _openExpectRejected(
-        UpDownVault.OpenItem[] memory items,
-        UpDownVault.SignedReading[] memory rs,
+        InstantVault.Fill[] memory items,
+        InstantVault.SignedReading[] memory rs,
         uint256 index,
-        UpDownVault.Refusal why
+        InstantVault.Refusal why
     ) internal {
         _openExpectRejected(items, rs, index, why, 0);
     }
 
     /// The same, for a refusal by the module with its own `code`.
     function _openExpectRejected(
-        UpDownVault.OpenItem[] memory items,
-        UpDownVault.SignedReading[] memory rs,
+        InstantVault.Fill[] memory items,
+        InstantVault.SignedReading[] memory rs,
         uint256 index,
-        UpDownVault.Refusal why,
+        InstantVault.Refusal why,
         uint16 code
     ) internal {
-        bytes32 id = vault.hashIntent(items[index].intent);
-        address acct = items[index].intent.account;
-        bytes32 storedBefore = vault.calls(id);
-        uint256 floatBefore = _float(acct);
-        uint256 openBefore = _openStake(acct);
+        bytes32 id = vault.hashOrder(items[index].order);
+        address wallet = items[index].order.wallet;
+        bytes32 storedBefore = vault.trades(id);
+        uint256 balanceBefore = _balance(wallet);
+        uint256 openBefore = _openStake(wallet);
         vm.recordLogs();
         vm.prank(operator);
-        vault.openCalls(items, rs);
-        (bool found, uint256 gotIndex, UpDownVault.Refusal gotWhy, uint16 gotCode) =
-            _eventWithCode(vm.getRecordedLogs(), UpDownVault.CallRejected.selector, id);
-        assertTrue(found, "no CallRejected");
+        vault.openTrades(items, rs);
+        (bool found, uint256 gotIndex, InstantVault.Refusal gotWhy, uint16 gotCode) =
+            _eventWithCode(vm.getRecordedLogs(), InstantVault.OrderRejected.selector, id);
+        assertTrue(found, "no OrderRejected");
         assertEq(gotIndex, index, "index");
         assertEq(uint8(gotWhy), uint8(why), "reason");
         assertEq(gotCode, code, "module code");
         if (items.length == 1) {
-            assertEq(vault.calls(id), storedBefore, "call stored");
-            assertEq(_float(acct), floatBefore, "float moved");
-            assertEq(_openStake(acct), openBefore, "stake moved");
+            assertEq(vault.trades(id), storedBefore, "trade stored");
+            assertEq(_balance(wallet), balanceBefore, "balance moved");
+            assertEq(_openStake(wallet), openBefore, "stake moved");
         }
     }
 
     // ------------------------------------------------------------------------------------------ views
 
-    function _float(address a) internal view returns (uint256 f) {
-        (f,,,,,,) = vault.accounts(a);
+    function _balance(address a) internal view returns (uint256 f) {
+        (f,,,,,,) = vault.players(a);
     }
 
     function _openStake(address a) internal view returns (uint256 s) {
-        (, uint48 u,,,,,) = vault.accounts(a);
+        (, uint48 u,,,,,) = vault.players(a);
         s = uint256(u) * CENT;
     }
 
@@ -409,11 +409,11 @@ abstract contract Base is Test {
     }
 
     function _dayLoss(address a) internal view returns (int64 d) {
-        (,,,,,, d) = _accountTail(a);
+        (,,,,,, d) = _playerTail(a);
     }
 
-    function _accountTail(address a) internal view returns (uint96, uint48, uint48, uint32, uint32, uint32, int64) {
-        (uint96 f, uint48 s, uint48 l, uint32 e, uint32 lo, uint32 d, int64 dl) = vault.accounts(a);
+    function _playerTail(address a) internal view returns (uint96, uint48, uint48, uint32, uint32, uint32, int64) {
+        (uint96 f, uint48 s, uint48 l, uint32 e, uint32 lo, uint32 d, int64 dl) = vault.players(a);
         return (f, s, l, e, lo, d, dl);
     }
 }

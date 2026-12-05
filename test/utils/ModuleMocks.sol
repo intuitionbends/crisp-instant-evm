@@ -3,19 +3,19 @@ pragma solidity 0.8.28;
 
 import {Reading, Outcome, IRuleModule} from "../../src/RuleModule.sol";
 
-/// @notice A second bet shape for tests: any pick from 0 to 3, one entry reading, decided by one evidence reading
-///         whose `data` names the outcome (low two bits: 0 won, 1 lost, 2 level, 3 void). It answers whatever the
+/// @notice A second bet shape for tests: any side from 0 to 3, one entry reading, decided by one evidence reading
+///         whose `line` names the outcome (low two bits: 0 won, 1 lost, 2 tied, 3 void). It answers whatever the
 ///         reading says, so the invariant handler can drive every outcome through a module that is not module 1.
 contract ToyModule is IRuleModule {
     bytes32 public constant STATE = bytes32(uint256(7));
     bytes32 public constant TOY_VOID = "toy_void";
 
-    function open(bytes32, uint8 pick, bytes calldata, Reading[] calldata entry)
+    function open(bytes32, uint8 side, bytes calldata, Reading[] calldata entry)
         external
         pure
         returns (bytes32, uint16)
     {
-        if (pick > 3) return (0, 1);
+        if (side > 3) return (0, 1);
         if (entry.length != 1) return (0, 2);
         return (STATE, 0);
     }
@@ -26,10 +26,10 @@ contract ToyModule is IRuleModule {
         returns (Outcome, bytes32, uint16)
     {
         if (state != STATE || evidence.length != 1) return (Outcome.NotYet, 0, 3);
-        uint256 o = uint256(evidence[0].data) & 3;
+        uint256 o = uint256(evidence[0].line) & 3;
         if (o == 0) return (Outcome.Won, 0, 0);
         if (o == 1) return (Outcome.Lost, 0, 0);
-        if (o == 2) return (Outcome.Level, 0, 0);
+        if (o == 2) return (Outcome.Tied, 0, 0);
         return (Outcome.Void, TOY_VOID, 0);
     }
 }
@@ -87,7 +87,7 @@ contract MalformedModule {
                 mstore(64, 0x10000)
                 return(0, 96)
             }
-            // decide: Void with no label.
+            // decide: Void with no reason.
             case 2 {
                 mstore(0, 4)
                 mstore(32, 0)
@@ -120,7 +120,7 @@ contract StateWritingModule {
     }
 }
 
-/// @notice Opens anything; reverts when asked to decide. Its calls can only be voided or exited.
+/// @notice Opens anything; reverts when asked to decide. Its trades can only be voided or exited.
 contract DecideRevertsModule is IRuleModule {
     function open(bytes32, uint8, bytes calldata, Reading[] calldata) external pure returns (bytes32, uint16) {
         return (bytes32(uint256(1)), 0);

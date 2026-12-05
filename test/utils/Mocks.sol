@@ -59,7 +59,7 @@ contract MockUSDT {
     }
 }
 
-/// @notice A smart account that answers ERC-1271 for signatures by its owner key, standing in for Kernel 0.3.1.
+/// @notice A smart wallet that answers ERC-1271 for signatures by its owner key, standing in for Kernel 0.3.1.
 /// @dev    Real Kernel wraps the digest in its own EIP-712 domain before its ECDSA validator checks it; the
 ///         ZeroDev SDK's signTypedData does that wrapping. The vault only ever passes its own digest, so this mock
 ///         exercises the vault's side of the check, not Kernel's.
@@ -79,5 +79,5 @@ contract MockSmartAccount {
     }
 }
 
-/// @notice A contract account that does not implement ERC-1271 at all.
+/// @notice A contract wallet that does not implement ERC-1271 at all.
 contract NoSigAccount {}

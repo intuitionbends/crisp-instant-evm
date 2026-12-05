@@ -1,6 +1,6 @@
 #!/bin/bash
-# Mainnet-copy check: deploys UpDownVault v2 on a local fork of BSC mainnet and runs a real Kernel 0.3.1 account
-# (Predict's ECDSA validator) through permission, move in, open, settle, void, late void and move out with real USDT.
+# Mainnet-copy check: deploys InstantVault v3 on a local fork of BSC mainnet and runs a real Kernel 0.3.1 account
+# (Predict's ECDSA validator) through permission, deposit, fill, settle, void, late void and withdraw with real USDT.
 # Uses only anvil's public test keys; nothing is sent to BSC. Needs crisp-trading checked out beside this repo with
 # its node_modules installed (for viem and the ZeroDev SDK), or CRISP_TRADING_DIR pointing at it.
 #   test/fork/run.sh            BSC_RPC=... to fork from another RPC
@@ -17,7 +17,7 @@ cd "$REPO"
 VAULT=$(VAULT_ADMIN=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 VAULT_OPERATOR=0x70997970C51812dc3A010C7d01b50e0d17dc79C8 \
   VAULT_ORACLE=0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC VAULT_GUARDIAN=0x90F79bf6EB2c4f870365E785982E1f101E93b906 \
   VAULT_FEE_RECIPIENT=0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65 \
-  forge script script/DeployUpDownVault.s.sol --rpc-url http://127.0.0.1:$PORT --broadcast \
-  --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 2>&1 | sed -nE 's/.*UpDownVault deployed at (0x[0-9a-fA-F]{40}).*/\1/p')
+  forge script script/DeployInstantVault.s.sol --rpc-url http://127.0.0.1:$PORT --broadcast \
+  --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 2>&1 | sed -nE 's/.*InstantVault deployed at (0x[0-9a-fA-F]{40}).*/\1/p')
 [ -n "$VAULT" ] || { echo "deploy failed"; exit 1; }
 node test/fork/kernel-flow.cjs "$VAULT"

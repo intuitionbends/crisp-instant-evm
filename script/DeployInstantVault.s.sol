@@ -2,8 +2,8 @@
 pragma solidity 0.8.28;
 
 import {Script, console} from "forge-std/Script.sol";
-import {UpDownVault} from "../src/UpDownVault.sol";
-import {LineModule} from "../src/modules/LineModule.sol";
+import {InstantVault} from "../src/InstantVault.sol";
+import {UpDownModule} from "../src/modules/UpDownModule.sol";
 import {TestUSDT} from "./TestUSDT.sol";
 
 interface IERC20Meta {
@@ -11,24 +11,24 @@ interface IERC20Meta {
     function symbol() external view returns (string memory);
 }
 
-/// @notice Deploys UpDownVault to BSC mainnet (on BSC USDT) or BSC testnet (on a test USDT this script deploys,
+/// @notice Deploys InstantVault to BSC mainnet (on BSC USDT) or BSC testnet (on a test USDT this script deploys,
 ///         unless TEST_TOKEN names one already deployed).
 ///
 /// Role addresses come from the environment; every other setting is written here so it is reviewed in the code:
 ///   VAULT_ADMIN, VAULT_OPERATOR, VAULT_ORACLE, VAULT_GUARDIAN, VAULT_FEE_RECIPIENT
 ///
 /// Dry run (no signer, nothing sent):
-///   forge script script/DeployUpDownVault.s.sol --rpc-url https://bsc-testnet-dataseed.bnbchain.org
+///   forge script script/DeployInstantVault.s.sol --rpc-url https://bsc-testnet-dataseed.bnbchain.org
 /// Broadcast (asks for the keystore password):
-///   forge script script/DeployUpDownVault.s.sol --rpc-url https://bsc-testnet-dataseed.bnbchain.org \
+///   forge script script/DeployInstantVault.s.sol --rpc-url https://bsc-testnet-dataseed.bnbchain.org \
 ///     --keystore <path> --broadcast --slow
-contract DeployUpDownVault is Script {
+contract DeployInstantVault is Script {
     uint256 internal constant BSC_MAINNET = 56;
     uint256 internal constant BSC_TESTNET = 97;
     address internal constant BSC_USDT = 0x55d398326f99059fF775485246999027B3197955;
 
-    function config(address token) public view returns (UpDownVault.Config memory c) {
-        c = UpDownVault.Config({
+    function config(address token) public view returns (InstantVault.Config memory c) {
+        c = InstantVault.Config({
             token: token,
             admin: vm.envAddress("VAULT_ADMIN"),
             operator: vm.envAddress("VAULT_OPERATOR"),
@@ -38,7 +38,7 @@ contract DeployUpDownVault is Script {
             unit: 1e16, // one cent: stakes are whole cents; fee and payout round down to the cent
             feeLimitBps: 500, // fixed fee limit, 5%; the ceiling starts at 0 until the admin sets it
             feeRoundsUp: false, // fee rounds down to the cent
-            silenceSeconds: 6 hours, // operator silence (or a call this old) before exit opens
+            silenceSeconds: 6 hours, // operator silence (or a trade this old) before exit opens
             dayOffsetSeconds: 8 hours, // daily loss limit day starts at midnight UTC+8
             maxPriceX100: 1000, // price ceiling, 10.00x: covers the engine's 8.50x (Dota) and 7.91x (F1) with room for settings changes; cannot be raised later
             keyChangeDelay: 24 hours, // wait before a new operator, oracle or guardian key, or a new module, takes effect
@@ -46,12 +46,12 @@ contract DeployUpDownVault is Script {
         });
     }
 
-    /// Module 1's caps: the largest a signed call may say. Dota's lateness limit is 20 s (F1's 3 s) and both take
-    /// an entry at most 3 readings after the one seen, so nothing above that can be signed even by mistake.
-    uint32 internal constant LINE_MAX_LATE = 20;
-    uint32 internal constant LINE_MAX_ENTRY_LAG = 3;
+    /// Module 1's caps: the largest a signed order may say. Dota's lateness limit is 20 s (F1's 3 s) and both take
+    /// an entry at most 3 readings after the quoted one, so nothing above that can be signed even by mistake.
+    uint32 internal constant UPDOWN_MAX_LATE = 20;
+    uint32 internal constant UPDOWN_MAX_ENTRY_LAG = 3;
 
-    function run() external returns (UpDownVault vault, address token, LineModule line) {
+    function run() external returns (InstantVault vault, address token, UpDownModule updown) {
         require(block.chainid == BSC_MAINNET || block.chainid == BSC_TESTNET, "not BSC mainnet (56) or testnet (97)");
 
         vm.startBroadcast();
@@ -61,24 +61,26 @@ contract DeployUpDownVault is Script {
             token = vm.envOr("TEST_TOKEN", address(0));
             if (token == address(0)) token = address(new TestUSDT());
         }
-        UpDownVault.Config memory c = config(token);
+        InstantVault.Config memory c = config(token);
         _checkBefore(c);
-        line = new LineModule(LINE_MAX_LATE, LINE_MAX_ENTRY_LAG);
+        updown = new UpDownModule(UPDOWN_MAX_LATE, UPDOWN_MAX_ENTRY_LAG);
         address[] memory modules = new address[](1);
-        modules[0] = address(line);
-        vault = new UpDownVault(c, modules);
+        modules[0] = address(updown);
+        vault = new InstantVault(c, modules);
         vm.stopBroadcast();
 
         _checkAfter(vault, c);
         (address impl, bytes32 codehash, bool open) = vault.modules(1);
-        require(impl == address(line) && codehash == address(line).codehash && open, "module 1");
-        require(line.maxLateCap() == LINE_MAX_LATE && line.maxEntryLagCap() == LINE_MAX_ENTRY_LAG, "module 1 caps");
+        require(impl == address(updown) && codehash == address(updown).codehash && open, "module 1");
+        require(
+            updown.maxLateCap() == UPDOWN_MAX_LATE && updown.maxEntryLagCap() == UPDOWN_MAX_ENTRY_LAG, "module 1 caps"
+        );
         console.log("token          ", token);
-        console.log("LineModule (1) ", address(line));
-        console.log("UpDownVault deployed at", address(vault));
+        console.log("UpDownModule (1)", address(updown));
+        console.log("InstantVault deployed at", address(vault));
     }
 
-    function _checkBefore(UpDownVault.Config memory c) internal view {
+    function _checkBefore(InstantVault.Config memory c) internal view {
         require(c.token.code.length != 0, "no token at the USDT address");
         require(IERC20Meta(c.token).decimals() == 18, "USDT is not 18 decimals");
         bytes32 sym = keccak256(bytes(IERC20Meta(c.token).symbol()));
@@ -105,7 +107,7 @@ contract DeployUpDownVault is Script {
         }
     }
 
-    function _checkAfter(UpDownVault v, UpDownVault.Config memory c) internal view {
+    function _checkAfter(InstantVault v, InstantVault.Config memory c) internal view {
         require(address(v.token()) == c.token, "token");
         require(v.admin() == c.admin, "admin");
         require(v.operator() == c.operator, "operator");

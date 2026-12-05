@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Readies the v2 testnet vault for test trading, as its admin (the deployer): mints test USDT to the admin, funds the
+# Readies the v3 testnet vault for test trading, as its admin (the deployer): mints test USDT to the admin, funds the
 # house pool with it up to the amount, and sets the 1% fee. Testnet only; asks for the deployer keystore password once.
 # Each step already done is skipped, so it can be run again after a failure.
 #   ./script/testnet-setup.sh [house amount in tUSDT, default 1000]

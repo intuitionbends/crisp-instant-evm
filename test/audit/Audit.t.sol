@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {Vm} from "forge-std/Test.sol";
 import {Base} from "../utils/Base.sol";
-import {UpDownVault} from "../../src/UpDownVault.sol";
+import {InstantVault} from "../../src/InstantVault.sol";
 import {Reading, Outcome} from "../../src/RuleModule.sol";
 import {MockUSDT} from "../utils/Mocks.sol";
 import {
@@ -17,230 +17,232 @@ import {
 } from "../utils/AuditMocks.sol";
 
 /// @notice What a stolen operator key can and cannot do. Each test is one attempt; the vault must refuse it or
-///         limit it to what the plan accepts (opening only what a device key signed, paying floats only to owners).
+///         limit it to what the plan accepts (opening only what a session key signed, paying balances only to owners).
 contract OperatorCompromiseTest is Base {
     function setUp() public override {
         super.setUp();
         _authoriseDefaults();
-        _fill(alice, aliceDevice, 100 * USDT);
-        _fill(bob, bobDevice, 100 * USDT);
+        _deposit(alice, aliceSession, 100 * USDT);
+        _deposit(bob, bobSession, 100 * USDT);
     }
 
-    function test_recallAlwaysPaysTheOwnerNotTheOperator() public {
+    function test_withdrawAlwaysPaysTheOwnerNotTheOperator() public {
         uint256 opBefore = usdt.balanceOf(operator);
         uint256 aliceBefore = usdt.balanceOf(alice);
         vm.prank(operator);
-        vault.recall(alice, type(uint256).max);
+        vault.withdraw(alice, type(uint256).max);
         assertEq(usdt.balanceOf(operator), opBefore);
         assertEq(usdt.balanceOf(alice), aliceBefore + 100 * USDT);
     }
 
-    function test_cannotFillUsingAnotherAccountsPermission() public {
+    function test_cannotDepositUsingAnotherWalletsPermission() public {
         vm.prank(operator);
-        vm.expectRevert(UpDownVault.PermissionExpired.selector);
-        vault.fill(alice, bobDevice, 1);
+        vm.expectRevert(InstantVault.PermissionExpired.selector);
+        vault.deposit(alice, bobSession, 1);
     }
 
-    function test_fillOnlyMovesTheAccountsOwnMoneyIntoItsOwnFloat() public {
+    function test_depositOnlyMovesTheWalletsOwnMoneyIntoItsOwnBalance() public {
         uint256 bobWallet = usdt.balanceOf(bob);
-        _fill(alice, aliceDevice, 5 * USDT);
+        _deposit(alice, aliceSession, 5 * USDT);
         assertEq(usdt.balanceOf(bob), bobWallet, "another wallet touched");
-        assertEq(_float(alice), 105 * USDT);
+        assertEq(_balance(alice), 105 * USDT);
     }
 
-    function test_cannotOpenACallNobodySigned() public {
-        // The operator signs the intent itself.
+    function test_cannotOpenATradeNobodySigned() public {
+        // The operator signs the order itself.
         (, uint256 opKey) = makeAddrAndKey("operator");
         _openExpectRejected(
-            _one(_item(_intent(alice, 0, 1 * USDT, 30), opKey, 190, 0, 0)),
-            _one(_reading(MATCH, seq, 600, 0)),
+            _one(_fill(_order(alice, 0, 1 * USDT, 30), opKey, 190, 0, 0)),
+            _one(_reading(MARKET, seq, 600, 0)),
             0,
-            UpDownVault.Refusal.NoPermission
+            InstantVault.Refusal.NoPermission
         );
     }
 
-    function test_cannotMoveAnIntentToAnotherAccount() public {
-        UpDownVault.OpenItem memory o = _item(_intent(alice, 0, 1 * USDT, 30), aliceDeviceKey, 190, 0, 0);
-        o.intent.account = bob; // Alice's device signed for Alice
-        _openExpectRejected(_one(o), _one(_reading(MATCH, seq, 600, 0)), 0, UpDownVault.Refusal.NoPermission);
+    function test_cannotMoveAnOrderToAnotherWallet() public {
+        InstantVault.Fill memory o = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
+        o.order.wallet = bob; // Alice's session signed for Alice
+        _openExpectRejected(_one(o), _one(_reading(MARKET, seq, 600, 0)), 0, InstantVault.Refusal.NoPermission);
     }
 
     function test_cannotChargeMoreThanTheUserSigned() public {
         vm.prank(admin);
         vault.setFeeBps(500);
-        UpDownVault.CallIntent memory it = _intent(alice, 0, 1 * USDT, 30);
+        InstantVault.Order memory it = _order(alice, 0, 1 * USDT, 30);
         it.maxFeeBps = 100;
         _openExpectRejected(
-            _one(_item(it, aliceDeviceKey, 190, 101, 0)),
-            _one(_reading(MATCH, seq, 600, 0)),
+            _one(_fill(it, aliceSessionKey, 190, 101, 0)),
+            _one(_reading(MARKET, seq, 600, 0)),
             0,
-            UpDownVault.Refusal.FeeTooHigh
+            InstantVault.Refusal.FeeTooHigh
         );
     }
 
     function test_cannotPayLessThanTheUserSigned() public {
-        UpDownVault.CallIntent memory it = _intent(alice, 0, 1 * USDT, 30);
+        InstantVault.Order memory it = _order(alice, 0, 1 * USDT, 30);
         it.minPriceX100 = 190;
         _openExpectRejected(
-            _one(_item(it, aliceDeviceKey, 189, 0, 0)),
-            _one(_reading(MATCH, seq, 600, 0)),
+            _one(_fill(it, aliceSessionKey, 189, 0, 0)),
+            _one(_reading(MARKET, seq, 600, 0)),
             0,
-            UpDownVault.Refusal.PriceBelowMin
+            InstantVault.Refusal.PriceBelowMin
         );
     }
 
     function test_cannotPickAnEntryReadingOutsideTheWindow() public {
-        UpDownVault.CallIntent memory it = _intent(alice, 0, 1 * USDT, 30);
-        UpDownVault.OpenItem memory o = _item(it, aliceDeviceKey, 190, 0, 0);
+        InstantVault.Order memory it = _order(alice, 0, 1 * USDT, 30);
+        InstantVault.Fill memory o = _fill(it, aliceSessionKey, 190, 0, 0);
         // Backdated to before what the player saw.
         _openExpectRejected(
             _one(o),
-            _one(_reading(MATCH, _seen(it) - 1, 600, 0)),
+            _one(_reading(MARKET, _quotedSeq(it) - 1, 600, 0)),
             0,
-            UpDownVault.Refusal.ModuleRefused,
-            line.ENTRY_OUT_OF_RANGE()
+            InstantVault.Refusal.ModuleRefused,
+            updown.ENTRY_OUT_OF_RANGE()
         );
         // Later than the allowed lag (chosen after seeing the line move).
         _openExpectRejected(
             _one(o),
-            _one(_reading(MATCH, _seen(it) + 4, 600, 0)),
+            _one(_reading(MARKET, _quotedSeq(it) + 4, 600, 0)),
             0,
-            UpDownVault.Refusal.ModuleRefused,
-            line.ENTRY_OUT_OF_RANGE()
+            InstantVault.Refusal.ModuleRefused,
+            updown.ENTRY_OUT_OF_RANGE()
         );
-        // Another match's reading.
-        _openExpectRejected(_one(o), _one(_reading(OTHER_MATCH, _seen(it), 600, 0)), 0, UpDownVault.Refusal.WrongMatch);
+        // Another market's reading.
+        _openExpectRejected(
+            _one(o), _one(_reading(OTHER_MARKET, _quotedSeq(it), 600, 0)), 0, InstantVault.Refusal.WrongMarket
+        );
     }
 
-    function test_cannotOpenTheSameIntentTwice() public {
-        UpDownVault.OpenItem memory o = _item(_intent(alice, 0, 1 * USDT, 30), aliceDeviceKey, 190, 0, 0);
-        UpDownVault.SignedReading memory r = _reading(MATCH, seq, 600, 0);
+    function test_cannotOpenTheSameOrderTwice() public {
+        InstantVault.Fill memory o = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
+        InstantVault.SignedReading memory r = _reading(MARKET, seq, 600, 0);
         vm.prank(operator);
-        vault.openCalls(_one(o), _one(r));
-        _openExpectRejected(_one(o), _one(r), 0, UpDownVault.Refusal.Duplicate);
+        vault.openTrades(_one(o), _one(r));
+        _openExpectRejected(_one(o), _one(r), 0, InstantVault.Refusal.Duplicate);
         assertEq(_openStake(alice), 1 * USDT);
     }
 
     function test_cannotSettleOnAnythingButTheFirstReadingAtOrAfter() public {
-        Opened memory c = _openOne(alice, aliceDeviceKey, 0, 1 * USDT, 190, 0, 0);
-        UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, evidence: _idx(0, 1)});
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
+        InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
         // Skipping a reading to land on one that suits the house.
         _expectSettleRevert(
             items,
-            _two(_reading(MATCH, seq, 629, 0), _reading(MATCH, seq + 2, 640, -9)),
-            UpDownVault.Refusal.NotDecided,
-            line.NOT_CONSECUTIVE()
+            _two(_reading(MARKET, seq, 629, 0), _reading(MARKET, seq + 2, 640, -9)),
+            InstantVault.Refusal.NotDecided,
+            updown.NOT_CONSECUTIVE()
         );
         // Settling early.
         _expectSettleRevert(
             items,
-            _two(_reading(MATCH, seq, 620, 0), _reading(MATCH, seq + 1, 625, -9)),
-            UpDownVault.Refusal.NotDecided,
-            line.NOT_FIRST_AT_OR_AFTER()
+            _two(_reading(MARKET, seq, 620, 0), _reading(MARKET, seq + 1, 625, -9)),
+            InstantVault.Refusal.NotDecided,
+            updown.NOT_FIRST_AT_OR_AFTER()
         );
         // A later pair, once the first at-or-after has passed.
         _expectSettleRevert(
             items,
-            _two(_reading(MATCH, seq, 631, 0), _reading(MATCH, seq + 1, 632, -9)),
-            UpDownVault.Refusal.NotDecided,
-            line.NOT_FIRST_AT_OR_AFTER()
+            _two(_reading(MARKET, seq, 631, 0), _reading(MARKET, seq + 1, 632, -9)),
+            InstantVault.Refusal.NotDecided,
+            updown.NOT_FIRST_AT_OR_AFTER()
         );
-        // Readings from before the call opened.
+        // Readings from before the trade opened.
         _expectSettleRevert(
             items,
-            _two(_reading(MATCH, c.entrySeq - 2, 629, 0), _reading(MATCH, c.entrySeq - 1, 630, -9)),
-            UpDownVault.Refusal.NotDecided,
-            line.NOT_CONSECUTIVE()
+            _two(_reading(MARKET, c.entrySeq - 2, 629, 0), _reading(MARKET, c.entrySeq - 1, 630, -9)),
+            InstantVault.Refusal.NotDecided,
+            updown.NOT_CONSECUTIVE()
         );
     }
 
     function test_cannotSettleWithReadingsTheOracleDidNotSign() public {
-        Opened memory c = _openOne(alice, aliceDeviceKey, 0, 1 * USDT, 190, 0, 0);
-        UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, evidence: _idx(0, 1)});
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
+        InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
         (, uint256 opKey) = makeAddrAndKey("operator");
-        UpDownVault.SignedReading memory q = _reading(MATCH, seq + 1, 630, -9);
+        InstantVault.SignedReading memory q = _reading(MARKET, seq + 1, 630, -9);
         q.signature = _sign(opKey, vault.hashReading(q.reading));
-        UpDownVault.SignedReading[] memory rs = _two(_reading(MATCH, seq, 629, 0), q);
+        InstantVault.SignedReading[] memory rs = _two(_reading(MARKET, seq, 629, 0), q);
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UpDownVault.BadReading.selector, 1));
-        vault.settleCalls(items, rs);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 1));
+        vault.settleTrades(items, rs);
     }
 
     function test_cannotSettleAForgedRecord() public {
-        Opened memory c = _openOne(alice, aliceDeviceKey, 0, 10 * USDT, 190, 100, 0);
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 100, 0);
         for (uint256 f; f < 9; ++f) {
-            UpDownVault.CallRecord memory r = c.rec;
-            if (f == 0) r.account = bob;
-            if (f == 1) r.matchId = OTHER_MATCH;
-            if (f == 2) r.pick = 1;
+            InstantVault.TradeRecord memory r = c.rec;
+            if (f == 0) r.wallet = bob;
+            if (f == 1) r.marketId = OTHER_MARKET;
+            if (f == 2) r.side = 1;
             if (f == 3) r.stakeUnits = 1;
             if (f == 4) r.priceX100 = 101;
             if (f == 5) r.feeBps = 0;
-            if (f == 6) r.state = bytes32(uint256(r.state) ^ 1); // another entry lead
+            if (f == 6) r.state = bytes32(uint256(r.state) ^ 1); // another entry line
             if (f == 7) r.module = 2;
             if (f == 8) r.epoch = 1;
-            UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-            items[0] = UpDownVault.SettleItem({id: c.id, call: r, evidence: _idx(0, 1)});
+            InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
+            items[0] = InstantVault.SettleItem({id: c.id, trade: r, evidence: _idx(0, 1)});
             _expectSettleRevert(
                 items,
                 _two(
-                    _reading(r.matchId, seq, int32(c.settleAt) - 1, 0),
-                    _reading(r.matchId, seq + 1, int32(c.settleAt), -1)
+                    _reading(r.marketId, seq, int32(c.settleAt) - 1, 0),
+                    _reading(r.marketId, seq + 1, int32(c.settleAt), -1)
                 ),
-                UpDownVault.Refusal.UnknownCall
+                InstantVault.Refusal.UnknownTrade
             );
             c.rec.epoch = 0;
         }
     }
 
     function test_cannotVoidForMoreThanTheStake() public {
-        Opened memory c = _openOne(alice, aliceDeviceKey, 0, 10 * USDT, 190, 0, 0);
-        UpDownVault.CallRecord memory r = c.rec;
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 0, 0);
+        InstantVault.TradeRecord memory r = c.rec;
         r.stakeUnits = 100_000;
-        UpDownVault.VoidItem[] memory items = new UpDownVault.VoidItem[](1);
-        items[0] = UpDownVault.VoidItem({id: c.id, call: r, label: "match_gone"});
+        InstantVault.VoidItem[] memory items = new InstantVault.VoidItem[](1);
+        items[0] = InstantVault.VoidItem({id: c.id, trade: r, reason: "match_gone"});
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UpDownVault.VoidRefused.selector, 0, UpDownVault.Refusal.UnknownCall));
-        vault.voidCalls(items);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.VoidRefused.selector, 0, InstantVault.Refusal.UnknownTrade));
+        vault.voidTrades(items);
     }
 
     function test_cannotTouchTheHouseOrFees() public {
         vm.startPrank(operator);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.withdrawHouse(operator, 1);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.setFeeRecipient(operator);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.setFeeBps(500);
         vm.stopPrank();
     }
 
-    function test_cannotFillPastTheSignedCapEvenAcrossCalls() public {
-        _fill(alice, aliceDevice, 900 * USDT); // to the 1,000 cap
+    function test_cannotDepositPastTheSignedCapEvenAcrossTrades() public {
+        _deposit(alice, aliceSession, 900 * USDT); // to the 1,000 cap
         vm.prank(operator);
-        vm.expectRevert(UpDownVault.OverFloatCap.selector);
-        vault.fill(alice, aliceDevice, 1);
+        vm.expectRevert(InstantVault.OverBalanceCap.selector);
+        vault.deposit(alice, aliceSession, 1);
     }
 
     function _expectSettleRevert(
-        UpDownVault.SettleItem[] memory items,
-        UpDownVault.SignedReading[] memory rs,
-        UpDownVault.Refusal why
+        InstantVault.SettleItem[] memory items,
+        InstantVault.SignedReading[] memory rs,
+        InstantVault.Refusal why
     ) internal {
         _expectSettleRevert(items, rs, why, 0);
     }
 
     function _expectSettleRevert(
-        UpDownVault.SettleItem[] memory items,
-        UpDownVault.SignedReading[] memory rs,
-        UpDownVault.Refusal why,
+        InstantVault.SettleItem[] memory items,
+        InstantVault.SignedReading[] memory rs,
+        InstantVault.Refusal why,
         uint16 code
     ) internal {
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UpDownVault.SettleRefused.selector, 0, why, code));
-        vault.settleCalls(items, rs);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.SettleRefused.selector, 0, why, code));
+        vault.settleTrades(items, rs);
     }
 }
 
@@ -248,133 +250,133 @@ contract OperatorCompromiseTest is Base {
 contract UserAttackTest is Base {
     uint256 eveKey;
     address eve;
-    uint256 eveDeviceKey;
-    address eveDevice;
+    uint256 eveSessionKey;
+    address eveSession;
 
     function setUp() public override {
         super.setUp();
         _authoriseDefaults();
         (eve, eveKey) = makeAddrAndKey("eve");
-        (eveDevice, eveDeviceKey) = makeAddrAndKey("eveDevice");
+        (eveSession, eveSessionKey) = makeAddrAndKey("eveSession");
         usdt.mint(eve, 1_000 * USDT);
         vm.prank(eve);
         usdt.approve(address(vault), type(uint256).max);
-        _authorise(_permission(eve, eveDevice, 1), eveKey);
-        _fill(alice, aliceDevice, 100 * USDT);
-        _fill(eve, eveDevice, 100 * USDT);
+        _authorise(_permission(eve, eveSession, 1), eveKey);
+        _deposit(alice, aliceSession, 100 * USDT);
+        _deposit(eve, eveSession, 100 * USDT);
     }
 
-    function test_cannotOpenOnSomeoneElsesAccount() public {
+    function test_cannotOpenOnSomeoneElsesWallet() public {
         _openExpectRejected(
-            _one(_item(_intent(alice, 0, 1 * USDT, 30), eveDeviceKey, 190, 0, 0)),
-            _one(_reading(MATCH, seq, 600, 0)),
+            _one(_fill(_order(alice, 0, 1 * USDT, 30), eveSessionKey, 190, 0, 0)),
+            _one(_reading(MARKET, seq, 600, 0)),
             0,
-            UpDownVault.Refusal.NoPermission
+            InstantVault.Refusal.NoPermission
         );
     }
 
-    function test_cannotRecallSomeoneElsesFloat() public {
+    function test_cannotWithdrawSomeoneElsesBalance() public {
         vm.prank(eve);
-        vm.expectRevert(UpDownVault.NotAllowed.selector);
-        vault.recall(alice, 1);
+        vm.expectRevert(InstantVault.NotAllowed.selector);
+        vault.withdraw(alice, 1);
     }
 
     function test_cannotRevokeSomeoneElsesKey() public {
         vm.prank(eve);
-        vault.revoke(aliceDevice); // only clears eve's own (empty) entry
-        (, uint32 until,,) = vault.permissions(alice, aliceDevice);
+        vault.revoke(aliceSession); // only clears eve's own (empty) entry
+        (, uint32 until,,) = vault.permissions(alice, aliceSession);
         assertGt(until, 0);
     }
 
     function test_exitOnlyAffectsTheCaller() public {
-        _openOne(alice, aliceDeviceKey, 0, 10 * USDT, 190, 0, 0);
+        _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 0, 0);
         vm.warp(block.timestamp + 6 hours);
         vm.prank(eve);
         vault.exit();
-        assertEq(_float(alice), 90 * USDT);
+        assertEq(_balance(alice), 90 * USDT);
         assertEq(_openStake(alice), 10 * USDT);
     }
 
-    function test_cannotEscapeALosingCallWhileTheOperatorIsActive() public {
-        _openOne(eve, eveDeviceKey, 0, 10 * USDT, 190, 0, 0);
+    function test_cannotEscapeALosingTradeWhileTheOperatorIsActive() public {
+        _openOne(eve, eveSessionKey, 0, 10 * USDT, 190, 0, 0);
         vm.prank(eve);
-        vm.expectRevert(UpDownVault.OperatorActive.selector);
+        vm.expectRevert(InstantVault.OperatorActive.selector);
         vault.exit();
-        // Recall reaches only the free float, never the stake in the call.
+        // Withdraw reaches only the free balance, never the stake in the trade.
         vm.prank(eve);
-        vault.recall(eve, type(uint256).max);
+        vault.withdraw(eve, type(uint256).max);
         assertEq(_openStake(eve), 10 * USDT);
     }
 
-    /// The fix for batch griefing: a player who empties their float or revokes their key just before the batch
-    /// lands only loses their own call; everyone else's opens.
-    function test_cannotStopOtherPlayersCalls() public {
-        UpDownVault.SignedReading memory r = _reading(MATCH, seq, 600, 0);
-        UpDownVault.OpenItem[] memory items = new UpDownVault.OpenItem[](3);
-        items[0] = _item(_intent(eve, 0, 10 * USDT, 30), eveDeviceKey, 190, 0, 0);
-        items[1] = _item(_intent(alice, 0, 10 * USDT, 30), aliceDeviceKey, 190, 0, 0);
-        items[2] = _item(_intent(eve, 1, 10 * USDT, 30), eveDeviceKey, 190, 0, 0);
-        // Eve front-runs: empties her float, then revokes her key.
+    /// The fix for batch griefing: a player who empties their balance or revokes their key just before the batch
+    /// lands only loses their own order; everyone else's opens.
+    function test_cannotStopOtherPlayersTrades() public {
+        InstantVault.SignedReading memory r = _reading(MARKET, seq, 600, 0);
+        InstantVault.Fill[] memory items = new InstantVault.Fill[](3);
+        items[0] = _fill(_order(eve, 0, 10 * USDT, 30), eveSessionKey, 190, 0, 0);
+        items[1] = _fill(_order(alice, 0, 10 * USDT, 30), aliceSessionKey, 190, 0, 0);
+        items[2] = _fill(_order(eve, 1, 10 * USDT, 30), eveSessionKey, 190, 0, 0);
+        // Eve front-runs: empties her balance, then revokes her key.
         vm.prank(eve);
-        vault.recall(eve, type(uint256).max);
+        vault.withdraw(eve, type(uint256).max);
         vm.recordLogs();
         vm.prank(operator);
-        vault.openCalls(items, _one(r));
+        vault.openTrades(items, _one(r));
         Vm.Log[] memory logs = vm.getRecordedLogs();
-        (bool f0,, UpDownVault.Refusal w0) =
-            _eventFor(logs, UpDownVault.CallRejected.selector, vault.hashIntent(items[0].intent));
+        (bool f0,, InstantVault.Refusal w0) =
+            _eventFor(logs, InstantVault.OrderRejected.selector, vault.hashOrder(items[0].order));
         assertTrue(f0);
-        assertEq(uint8(w0), uint8(UpDownVault.Refusal.FloatShort));
-        assertEq(_openStake(alice), 10 * USDT, "Alice's call opened");
+        assertEq(uint8(w0), uint8(InstantVault.Refusal.BalanceShort));
+        assertEq(_openStake(alice), 10 * USDT, "Alice's trade opened");
 
         vm.prank(eve);
-        vault.revoke(eveDevice);
-        UpDownVault.OpenItem[] memory more = new UpDownVault.OpenItem[](2);
-        more[0] = _item(_intent(eve, 0, 1 * USDT, 30), eveDeviceKey, 190, 0, 0);
-        more[1] = _item(_intent(alice, 1, 1 * USDT, 30), aliceDeviceKey, 190, 0, 0);
-        _openExpectRejected(more, _one(r), 0, UpDownVault.Refusal.NoPermission);
+        vault.revoke(eveSession);
+        InstantVault.Fill[] memory more = new InstantVault.Fill[](2);
+        more[0] = _fill(_order(eve, 0, 1 * USDT, 30), eveSessionKey, 190, 0, 0);
+        more[1] = _fill(_order(alice, 1, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
+        _openExpectRejected(more, _one(r), 0, InstantVault.Refusal.NoPermission);
         assertEq(_openStake(alice), 11 * USDT);
     }
 
     /// Exiting at the last moment cannot stop a settle batch for others either.
     function test_exitCannotStopOtherPlayersSettles() public {
-        Opened memory a = _openOne(alice, aliceDeviceKey, 0, 10 * USDT, 190, 0, 0);
+        Opened memory a = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 0, 0);
         seq -= 1;
-        Opened memory e = _openOne(eve, eveDeviceKey, 0, 10 * USDT, 190, 0, 0);
+        Opened memory e = _openOne(eve, eveSessionKey, 0, 10 * USDT, 190, 0, 0);
         vm.warp(block.timestamp + 6 hours);
         vm.prank(eve);
         vault.exit();
-        UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](2);
-        items[0] = UpDownVault.SettleItem({id: e.id, call: e.rec, evidence: _idx(0, 1)});
-        items[1] = UpDownVault.SettleItem({id: a.id, call: a.rec, evidence: _idx(0, 1)});
-        UpDownVault.SignedReading[] memory rs = _two(_reading(MATCH, seq, 629, 0), _reading(MATCH, seq + 1, 630, 5));
+        InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](2);
+        items[0] = InstantVault.SettleItem({id: e.id, trade: e.rec, evidence: _idx(0, 1)});
+        items[1] = InstantVault.SettleItem({id: a.id, trade: a.rec, evidence: _idx(0, 1)});
+        InstantVault.SignedReading[] memory rs = _two(_reading(MARKET, seq, 629, 0), _reading(MARKET, seq + 1, 630, 5));
         vm.prank(operator);
-        vault.settleCalls(items, rs);
-        assertEq(_float(alice), 90 * USDT + 19 * USDT);
+        vault.settleTrades(items, rs);
+        assertEq(_balance(alice), 90 * USDT + 19 * USDT);
     }
 
-    function test_cannotReplayAnotherPlayersIntentOntoTheirOwnAccount() public {
-        UpDownVault.OpenItem memory o = _item(_intent(alice, 0, 1 * USDT, 30), aliceDeviceKey, 190, 0, 0);
-        UpDownVault.SignedReading memory r = _reading(MATCH, seq, 600, 0);
+    function test_cannotReplayAnotherPlayersOrderOntoTheirOwnWallet() public {
+        InstantVault.Fill memory o = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
+        InstantVault.SignedReading memory r = _reading(MARKET, seq, 600, 0);
         vm.prank(operator);
-        vault.openCalls(_one(o), _one(r));
-        o.intent.account = eve;
-        _openExpectRejected(_one(o), _one(r), 0, UpDownVault.Refusal.NoPermission);
+        vault.openTrades(_one(o), _one(r));
+        o.order.wallet = eve;
+        _openExpectRejected(_one(o), _one(r), 0, InstantVault.Refusal.NoPermission);
     }
 
     function test_aStolenLowLimitKeyIsBoundByItsOwnLimit() public {
-        // Alice has a second device with a small daily loss limit; its key is stolen.
+        // Alice has a second session with a small daily loss limit; its key is stolen.
         (address laptop, uint256 laptopKey) = makeAddrAndKey("aliceLaptop");
-        UpDownVault.Permission memory p = _permission(alice, laptop, 1);
+        InstantVault.Permission memory p = _permission(alice, laptop, 1);
         p.dailyLossLimit = 5 * USDT;
         _authorise(p, aliceKey);
         Opened memory c = _openOne(alice, laptopKey, 0, 5 * USDT, 190, 0, 0);
         _settleOne(c, -1); // lost 5
         _openExpectRejected(
-            _one(_item(_intent(alice, 0, 1 * CENT, 30), laptopKey, 190, 0, 0)),
-            _one(_reading(MATCH, seq, 600, 0)),
+            _one(_fill(_order(alice, 0, 1 * CENT, 30), laptopKey, 190, 0, 0)),
+            _one(_reading(MARKET, seq, 600, 0)),
             0,
-            UpDownVault.Refusal.DailyLossLimit
+            InstantVault.Refusal.DailyLossLimit
         );
     }
 }
@@ -384,25 +386,25 @@ contract AdminGuardianLimitsTest is Base {
     function setUp() public override {
         super.setUp();
         _authoriseDefaults();
-        _fill(alice, aliceDevice, 100 * USDT);
+        _deposit(alice, aliceSession, 100 * USDT);
     }
 
-    function test_adminCannotReachFloatsLockedMoneyOrRecall() public {
-        _openOne(alice, aliceDeviceKey, 0, 50 * USDT, 190, 0, 0);
+    function test_adminCannotReachBalancesLockedMoneyOrWithdraw() public {
+        _openOne(alice, aliceSessionKey, 0, 50 * USDT, 190, 0, 0);
         uint256 free = _houseFree();
         vm.startPrank(admin);
-        vm.expectRevert(UpDownVault.InsufficientHouse.selector);
+        vm.expectRevert(InstantVault.InsufficientHouse.selector);
         vault.withdrawHouse(admin, free + 1);
-        vm.expectRevert(UpDownVault.NotAllowed.selector);
-        vault.recall(alice, 1);
+        vm.expectRevert(InstantVault.NotAllowed.selector);
+        vault.withdraw(alice, 1);
         vm.stopPrank();
-        assertEq(_float(alice), 50 * USDT);
+        assertEq(_balance(alice), 50 * USDT);
         assertEq(_houseLocked(), 45 * USDT);
     }
 
     /// Informational finding: the admin can redirect fees already accrued, not only future ones.
     function test_adminCanRedirectAccruedFees() public {
-        Opened memory c = _openOne(alice, aliceDeviceKey, 0, 50 * USDT, 190, 100, 0);
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 50 * USDT, 190, 100, 0);
         _settleOne(c, -1);
         address elsewhere = makeAddr("elsewhere");
         vm.prank(admin);
@@ -413,21 +415,21 @@ contract AdminGuardianLimitsTest is Base {
     }
 
     function test_guardianPauseNeverTrapsMoney() public {
-        Opened memory c = _openOne(alice, aliceDeviceKey, 0, 10 * USDT, 190, 100, 0);
-        Opened memory d = _openOne(alice, aliceDeviceKey, 1, 10 * USDT, 190, 100, 0);
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 100, 0);
+        Opened memory d = _openOne(alice, aliceSessionKey, 1, 10 * USDT, 190, 100, 0);
         vm.prank(guardian);
         vault.pause();
         _settleOne(c, -1); // settles while paused
-        UpDownVault.VoidItem[] memory v = new UpDownVault.VoidItem[](1);
-        v[0] = UpDownVault.VoidItem({id: d.id, call: d.rec, label: "match_gone"});
+        InstantVault.VoidItem[] memory v = new InstantVault.VoidItem[](1);
+        v[0] = InstantVault.VoidItem({id: d.id, trade: d.rec, reason: "match_gone"});
         vm.prank(operator);
-        vault.voidCalls(v); // voids while paused
+        vault.voidTrades(v); // voids while paused
         vault.withdrawFees(); // fee sweep while paused
         vm.prank(alice);
-        vault.recall(alice, type(uint256).max); // recall while paused
-        assertEq(_float(alice), 0);
+        vault.withdraw(alice, type(uint256).max); // withdraw while paused
+        assertEq(_balance(alice), 0);
         vm.prank(guardian);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.unpause();
     }
 
@@ -438,13 +440,13 @@ contract AdminGuardianLimitsTest is Base {
         vm.prank(safe);
         vault.acceptAdmin();
         vm.startPrank(admin);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.withdrawHouse(admin, 1);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.fundHouse(1);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.unpause();
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.transferAdmin(admin);
         vm.stopPrank();
     }
@@ -455,86 +457,86 @@ contract SignatureAttackTest is Base {
     function setUp() public override {
         super.setUp();
         _authoriseDefaults();
-        _fill(alice, aliceDevice, 100 * USDT);
+        _deposit(alice, aliceSession, 100 * USDT);
     }
 
     function test_permissionForOneVaultIsRefusedByAnother() public {
-        UpDownVault other = _newVault(_config());
-        UpDownVault.Permission memory p = _permission(alice, makeAddr("phone2"), 1);
+        InstantVault other = _newVault(_config());
+        InstantVault.Permission memory p = _permission(alice, makeAddr("phone2"), 1);
         bytes memory sig = _sign(aliceKey, vault.hashPermission(p));
         vm.prank(operator);
-        vm.expectRevert(UpDownVault.BadSignature.selector);
+        vm.expectRevert(InstantVault.BadSignature.selector);
         other.authorise(p, sig);
     }
 
-    function test_intentForOneVaultIsRefusedByAnother() public {
-        UpDownVault other = _newVault(_config());
-        // Alice authorises the same device key on the other vault, and funds it.
-        UpDownVault.Permission memory p = _permission(alice, aliceDevice, 1);
+    function test_orderForOneVaultIsRefusedByAnother() public {
+        InstantVault other = _newVault(_config());
+        // Alice authorises the same session key on the other vault, and funds it.
+        InstantVault.Permission memory p = _permission(alice, aliceSession, 1);
         bytes memory psig = _sign(aliceKey, other.hashPermission(p));
         vm.prank(operator);
         other.authorise(p, psig);
         vm.prank(alice);
         usdt.approve(address(other), type(uint256).max);
         vm.prank(operator);
-        other.fill(alice, aliceDevice, 10 * USDT);
+        other.deposit(alice, aliceSession, 10 * USDT);
         vm.startPrank(admin);
         usdt.approve(address(other), type(uint256).max);
         other.fundHouse(100 * USDT);
         vm.stopPrank();
-        // An intent signed for the first vault, and a reading signed for it.
-        UpDownVault.OpenItem memory o = _item(_intent(alice, 0, 1 * USDT, 30), aliceDeviceKey, 190, 0, 0);
-        UpDownVault.SignedReading memory r = _reading(MATCH, seq, 600, 0);
+        // An order signed for the first vault, and a reading signed for it.
+        InstantVault.Fill memory o = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
+        InstantVault.SignedReading memory r = _reading(MARKET, seq, 600, 0);
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UpDownVault.BadReading.selector, 0));
-        other.openCalls(_one(o), _one(r));
-        // With a reading signed for the other vault, the intent itself still does not verify there.
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 0));
+        other.openTrades(_one(o), _one(r));
+        // With a reading signed for the other vault, the order itself still does not verify there.
         Reading memory rr = r.reading;
         r.signature = _sign(oracleKey, other.hashReading(rr));
         vm.recordLogs();
         vm.prank(operator);
-        other.openCalls(_one(o), _one(r));
-        bytes32 otherId = other.hashIntent(o.intent);
-        (bool found,, UpDownVault.Refusal why) =
-            _eventFor(vm.getRecordedLogs(), UpDownVault.CallRejected.selector, otherId);
+        other.openTrades(_one(o), _one(r));
+        bytes32 otherId = other.hashOrder(o.order);
+        (bool found,, InstantVault.Refusal why) =
+            _eventFor(vm.getRecordedLogs(), InstantVault.OrderRejected.selector, otherId);
         assertTrue(found);
-        assertEq(uint8(why), uint8(UpDownVault.Refusal.NoPermission));
+        assertEq(uint8(why), uint8(InstantVault.Refusal.NoPermission));
     }
 
     function test_signaturesDoNotSurviveAChainChange() public {
-        UpDownVault.Permission memory p = _permission(alice, makeAddr("phone2"), 1);
+        InstantVault.Permission memory p = _permission(alice, makeAddr("phone2"), 1);
         bytes memory sig = _sign(aliceKey, vault.hashPermission(p));
         vm.chainId(97);
         vm.prank(operator);
-        vm.expectRevert(UpDownVault.BadSignature.selector);
+        vm.expectRevert(InstantVault.BadSignature.selector);
         vault.authorise(p, sig);
     }
 
     function test_noMessageCanStandInForAnother() public {
-        // The device key signs a reading-shaped digest; used as an intent it recovers someone else.
-        UpDownVault.CallIntent memory it = _intent(alice, 0, 1 * USDT, 30);
-        Reading memory fake = Reading({matchId: MATCH, seq: 1, clock: 1, data: _lead(1)});
-        UpDownVault.OpenItem memory o = _item(it, aliceDeviceKey, 190, 0, 0);
-        o.signature = _sign(aliceDeviceKey, vault.hashReading(fake));
-        _openExpectRejected(_one(o), _one(_reading(MATCH, seq, 600, 0)), 0, UpDownVault.Refusal.NoPermission);
-        // A device key's signature is not an oracle reading.
-        UpDownVault.SignedReading memory r = _reading(MATCH, seq, 600, 0);
-        r.signature = _sign(aliceDeviceKey, vault.hashReading(r.reading));
-        UpDownVault.OpenItem memory good = _item(_intent(alice, 0, 1 * USDT, 30), aliceDeviceKey, 190, 0, 0);
+        // The session key signs a reading-shaped digest; used as an order it recovers someone else.
+        InstantVault.Order memory it = _order(alice, 0, 1 * USDT, 30);
+        Reading memory fake = Reading({marketId: MARKET, seq: 1, clock: 1, line: _line(1)});
+        InstantVault.Fill memory o = _fill(it, aliceSessionKey, 190, 0, 0);
+        o.signature = _sign(aliceSessionKey, vault.hashReading(fake));
+        _openExpectRejected(_one(o), _one(_reading(MARKET, seq, 600, 0)), 0, InstantVault.Refusal.NoPermission);
+        // A session key's signature is not an oracle reading.
+        InstantVault.SignedReading memory r = _reading(MARKET, seq, 600, 0);
+        r.signature = _sign(aliceSessionKey, vault.hashReading(r.reading));
+        InstantVault.Fill memory good = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UpDownVault.BadReading.selector, 0));
-        vault.openCalls(_one(good), _one(r));
-        // The oracle is not a device key.
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 0));
+        vault.openTrades(_one(good), _one(r));
+        // The oracle is not a session key.
         _openExpectRejected(
-            _one(_item(_intent(alice, 0, 1 * USDT, 30), oracleKey, 190, 0, 0)),
-            _one(_reading(MATCH, seq, 600, 0)),
+            _one(_fill(_order(alice, 0, 1 * USDT, 30), oracleKey, 190, 0, 0)),
+            _one(_reading(MARKET, seq, 600, 0)),
             0,
-            UpDownVault.Refusal.NoPermission
+            InstantVault.Refusal.NoPermission
         );
     }
 
     function test_malformedSignaturesRecoverNobody() public {
-        UpDownVault.OpenItem memory o = _item(_intent(alice, 0, 1 * USDT, 30), aliceDeviceKey, 190, 0, 0);
+        InstantVault.Fill memory o = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
         bytes memory good = o.signature;
         bytes[4] memory bad;
         bad[0] = new bytes(65); // all zero
@@ -544,7 +546,7 @@ contract SignatureAttackTest is Base {
         bad[3] = abi.encodePacked(good, uint8(0)); // 66 bytes
         for (uint256 k; k < 4; ++k) {
             o.signature = bad[k];
-            _openExpectRejected(_one(o), _one(_reading(MATCH, seq, 600, 0)), 0, UpDownVault.Refusal.NoPermission);
+            _openExpectRejected(_one(o), _one(_reading(MARKET, seq, 600, 0)), 0, InstantVault.Refusal.NoPermission);
         }
     }
 
@@ -556,100 +558,100 @@ contract SignatureAttackTest is Base {
     }
 }
 
-/// @notice Hostile smart accounts at `authorise`.
+/// @notice Hostile smart players at `authorise`.
 contract Erc1271HardeningTest is Base {
-    /// A megabyte answer costs the account about 2M gas to produce inside its own frame (memory expansion),
+    /// A megabyte answer costs the wallet about 2M gas to produce inside its own frame (memory expansion),
     /// paid from the operator's transaction. The vault reads back only 32 bytes, so it does not pay a second
     /// time to copy it (that copy would add about as much again). The operator simulates `authorise` first.
     function test_returnBombIsNotCopiedAndFails() public {
-        address acct = address(new ReturnBombAccount());
-        UpDownVault.Permission memory p = _permission(acct, aliceDevice, 1);
+        address wallet = address(new ReturnBombAccount());
+        InstantVault.Permission memory p = _permission(wallet, aliceSession, 1);
         bytes memory sig = _sign(aliceKey, vault.hashPermission(p));
         vm.prank(operator);
         uint256 g = gasleft();
-        vm.expectRevert(UpDownVault.BadSignature.selector);
+        vm.expectRevert(InstantVault.BadSignature.selector);
         vault.authorise(p, sig);
         assertLt(g - gasleft(), 2_300_000, "the answer was copied into the vault's memory too");
     }
 
-    function test_gasBurnerFailsInsteadOfStealingTheCall() public {
-        address acct = address(new GasBurnAccount());
-        UpDownVault.Permission memory p = _permission(acct, aliceDevice, 1);
+    function test_gasBurnerFailsInsteadOfStealingTheTrade() public {
+        address wallet = address(new GasBurnAccount());
+        InstantVault.Permission memory p = _permission(wallet, aliceSession, 1);
         bytes memory sig = _sign(aliceKey, vault.hashPermission(p));
         vm.prank(operator);
-        vm.expectRevert(UpDownVault.BadSignature.selector);
+        vm.expectRevert(InstantVault.BadSignature.selector);
         vault.authorise{gas: 2_000_000}(p, sig);
     }
 
-    function test_anAccountThatApprovesEverythingOnlyAuthorisesItself() public {
+    function test_aWalletThatApprovesEverythingOnlyAuthorisesItself() public {
         address yes = address(new YesAccount());
         // It can give itself a permission (its own business)...
-        UpDownVault.Permission memory p = _permission(yes, aliceDevice, 1);
+        InstantVault.Permission memory p = _permission(yes, aliceSession, 1);
         vm.prank(operator);
         vault.authorise(p, hex"00");
         // ...but its answer means nothing for anyone else's permission.
-        UpDownVault.Permission memory q = _permission(alice, aliceDevice, 1);
+        InstantVault.Permission memory q = _permission(alice, aliceSession, 1);
         vm.prank(operator);
-        vm.expectRevert(UpDownVault.BadSignature.selector);
+        vm.expectRevert(InstantVault.BadSignature.selector);
         vault.authorise(q, hex"00");
     }
 }
 
 /// @notice The vault on tokens shaped differently from BSC USDT.
 contract TokenBehaviourTest is Base {
-    function _vaultOn(address token) internal returns (UpDownVault v) {
-        UpDownVault.Config memory c = _config();
+    function _vaultOn(address token) internal returns (InstantVault v) {
+        InstantVault.Config memory c = _config();
         c.token = token;
         v = _newVault(c);
     }
 
     function test_worksWithATokenThatReturnsNothing() public {
         NoReturnToken t = new NoReturnToken();
-        UpDownVault v = _vaultOn(address(t));
+        InstantVault v = _vaultOn(address(t));
         t.mint(alice, 10 * USDT);
         vm.prank(alice);
         t.approve(address(v), type(uint256).max);
-        UpDownVault.Permission memory p = _permission(alice, aliceDevice, 1);
+        InstantVault.Permission memory p = _permission(alice, aliceSession, 1);
         bytes memory sig = _sign(aliceKey, v.hashPermission(p));
         vm.startPrank(operator);
         v.authorise(p, sig);
-        v.fill(alice, aliceDevice, 10 * USDT);
-        v.recall(alice, 4 * USDT);
+        v.deposit(alice, aliceSession, 10 * USDT);
+        v.withdraw(alice, 4 * USDT);
         vm.stopPrank();
         assertEq(t.balanceOf(alice), 4 * USDT);
         assertEq(t.balanceOf(address(v)), 6 * USDT);
     }
 
     /// Known limitation, documented: a token that keeps part of each transfer leaves the vault short, because
-    /// `fill` credits what was asked for, not what arrived. BSC USDT takes no fee; the vault must not be
+    /// `deposit` credits what was asked for, not what arrived. BSC USDT takes no fee; the vault must not be
     /// deployed on a token that does.
     function test_knownLimitation_feeOnTransferLeavesTheVaultShort() public {
         FeeOnTransferToken t = new FeeOnTransferToken();
-        UpDownVault v = _vaultOn(address(t));
+        InstantVault v = _vaultOn(address(t));
         t.mint(alice, 100 * USDT);
         vm.prank(alice);
         t.approve(address(v), type(uint256).max);
-        UpDownVault.Permission memory p = _permission(alice, aliceDevice, 1);
+        InstantVault.Permission memory p = _permission(alice, aliceSession, 1);
         bytes memory sig = _sign(aliceKey, v.hashPermission(p));
         vm.startPrank(operator);
         v.authorise(p, sig);
-        v.fill(alice, aliceDevice, 100 * USDT);
+        v.deposit(alice, aliceSession, 100 * USDT);
         vm.stopPrank();
-        assertLt(t.balanceOf(address(v)), v.floatOf(alice));
+        assertLt(t.balanceOf(address(v)), v.balanceOf(alice));
     }
 }
 
-/// @notice A token that calls the recipient back cannot be used to take a float twice.
+/// @notice A token that calls the recipient back cannot be used to take a balance twice.
 contract ReentrancyTest is Base {
     HookToken hook;
-    UpDownVault v;
+    InstantVault v;
     ReentrantPlayer player;
     uint256 ownerKey;
 
     function setUp() public override {
         super.setUp();
         hook = new HookToken();
-        UpDownVault.Config memory c = _config();
+        InstantVault.Config memory c = _config();
         c.token = address(hook);
         v = _newVault(c);
         address owner;
@@ -658,19 +660,19 @@ contract ReentrancyTest is Base {
         player.setVault(v);
         player.approve(address(hook), address(v));
         hook.mint(address(player), 100 * USDT);
-        UpDownVault.Permission memory p = _permission(address(player), aliceDevice, 1);
+        InstantVault.Permission memory p = _permission(address(player), aliceSession, 1);
         bytes memory sig = _sign(ownerKey, v.hashPermission(p));
         vm.startPrank(operator);
         v.authorise(p, sig);
-        v.fill(address(player), aliceDevice, 100 * USDT);
+        v.deposit(address(player), aliceSession, 100 * USDT);
         vm.stopPrank();
     }
 
-    function test_reenteringRecallTakesOnlyWhatIsLeft() public {
+    function test_reenteringWithdrawTakesOnlyWhatIsLeft() public {
         player.setMode(1);
-        player.recall(30 * USDT);
-        assertEq(hook.balanceOf(address(player)), 100 * USDT, "never more than the float");
-        assertEq(v.floatOf(address(player)), 0);
+        player.withdraw(30 * USDT);
+        assertEq(hook.balanceOf(address(player)), 100 * USDT, "never more than the balance");
+        assertEq(v.balanceOf(address(player)), 0);
         assertEq(hook.balanceOf(address(v)), 0);
     }
 
@@ -684,37 +686,37 @@ contract ReentrancyTest is Base {
     }
 }
 
-/// @notice Every function against the pause: only `fill` and `openCalls` stop.
+/// @notice Every function against the pause: only `deposit` and `openTrades` stop.
 contract PauseMatrixTest is Base {
     function test_matrix() public {
         _authoriseDefaults();
-        _fill(alice, aliceDevice, 100 * USDT);
-        Opened memory a = _openOne(alice, aliceDeviceKey, 0, 10 * USDT, 190, 100, 0);
-        Opened memory b = _openOne(alice, aliceDeviceKey, 0, 10 * USDT, 190, 100, 0);
+        _deposit(alice, aliceSession, 100 * USDT);
+        Opened memory a = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 100, 0);
+        Opened memory b = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 100, 0);
         vm.prank(guardian);
         vault.pause();
 
         // Stopped.
         vm.prank(operator);
-        vm.expectRevert(UpDownVault.IsPaused.selector);
-        vault.fill(alice, aliceDevice, 1);
-        UpDownVault.OpenItem memory o = _item(_intent(alice, 0, 1 * USDT, 30), aliceDeviceKey, 190, 0, 0);
-        UpDownVault.SignedReading memory r = _reading(MATCH, seq, 600, 0);
+        vm.expectRevert(InstantVault.IsPaused.selector);
+        vault.deposit(alice, aliceSession, 1);
+        InstantVault.Fill memory o = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
+        InstantVault.SignedReading memory r = _reading(MARKET, seq, 600, 0);
         vm.prank(operator);
-        vm.expectRevert(UpDownVault.IsPaused.selector);
-        vault.openCalls(_one(o), _one(r));
+        vm.expectRevert(InstantVault.IsPaused.selector);
+        vault.openTrades(_one(o), _one(r));
 
         // Still working.
         _authorise(_permission(alice, makeAddr("tablet"), 1), aliceKey);
         _settleOne(a, -1);
-        UpDownVault.VoidItem[] memory v = new UpDownVault.VoidItem[](1);
-        v[0] = UpDownVault.VoidItem({id: b.id, call: b.rec, label: "match_gone"});
+        InstantVault.VoidItem[] memory v = new InstantVault.VoidItem[](1);
+        v[0] = InstantVault.VoidItem({id: b.id, trade: b.rec, reason: "match_gone"});
         vm.prank(operator);
-        vault.voidCalls(v);
+        vault.voidTrades(v);
         vm.prank(alice);
         vault.revoke(makeAddr("tablet"));
         vm.prank(alice);
-        vault.recall(alice, 1);
+        vault.withdraw(alice, 1);
         vault.withdrawFees();
         vm.startPrank(admin);
         vault.fundHouse(1);
@@ -726,7 +728,7 @@ contract PauseMatrixTest is Base {
         vm.warp(block.timestamp + 6 hours);
         vm.prank(alice);
         vault.exit();
-        assertEq(_float(alice), 0);
+        assertEq(_balance(alice), 0);
     }
 }
 
@@ -734,39 +736,39 @@ contract PauseMatrixTest is Base {
 contract AccessControlFuzzTest is Base {
     function testFuzz_onlyTheRoleMayCall(address who) public {
         vm.assume(who != operator && who != admin && who != guardian);
-        UpDownVault.Permission memory p = _permission(alice, aliceDevice, 1);
+        InstantVault.Permission memory p = _permission(alice, aliceSession, 1);
         vm.startPrank(who);
-        vm.expectRevert(UpDownVault.NotOperator.selector);
+        vm.expectRevert(InstantVault.NotOperator.selector);
         vault.authorise(p, "");
-        vm.expectRevert(UpDownVault.NotOperator.selector);
-        vault.fill(alice, aliceDevice, 1);
-        vm.expectRevert(UpDownVault.NotOperator.selector);
-        vault.openCalls(new UpDownVault.OpenItem[](0), new UpDownVault.SignedReading[](0));
-        vm.expectRevert(UpDownVault.NotOperator.selector);
-        vault.settleCalls(new UpDownVault.SettleItem[](0), new UpDownVault.SignedReading[](0));
-        vm.expectRevert(UpDownVault.NotOperator.selector);
-        vault.voidCalls(new UpDownVault.VoidItem[](0));
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotOperator.selector);
+        vault.deposit(alice, aliceSession, 1);
+        vm.expectRevert(InstantVault.NotOperator.selector);
+        vault.openTrades(new InstantVault.Fill[](0), new InstantVault.SignedReading[](0));
+        vm.expectRevert(InstantVault.NotOperator.selector);
+        vault.settleTrades(new InstantVault.SettleItem[](0), new InstantVault.SignedReading[](0));
+        vm.expectRevert(InstantVault.NotOperator.selector);
+        vault.voidTrades(new InstantVault.VoidItem[](0));
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.fundHouse(1);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.withdrawHouse(who, 1);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.setFeeBps(1);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.setFeeRecipient(who);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.transferAdmin(who);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.unpause();
-        vm.expectRevert(UpDownVault.NotGuardian.selector);
+        vm.expectRevert(InstantVault.NotGuardian.selector);
         vault.pause();
-        vm.expectRevert(UpDownVault.NotPendingAdmin.selector);
+        vm.expectRevert(InstantVault.NotPendingAdmin.selector);
         vault.acceptAdmin();
         vm.stopPrank();
         if (who != alice) {
             vm.prank(who);
-            vm.expectRevert(UpDownVault.NotAllowed.selector);
-            vault.recall(alice, 0);
+            vm.expectRevert(InstantVault.NotAllowed.selector);
+            vault.withdraw(alice, 0);
         }
     }
 }
@@ -776,76 +778,78 @@ contract BoundaryTest is Base {
     function setUp() public override {
         super.setUp();
         _authoriseDefaults();
-        _fill(alice, aliceDevice, 1_000 * USDT);
+        _deposit(alice, aliceSession, 1_000 * USDT);
     }
 
-    function _opens(UpDownVault.OpenItem memory o, UpDownVault.SignedReading memory r) internal returns (bool) {
-        bytes32 id = vault.hashIntent(o.intent);
+    function _opens(InstantVault.Fill memory o, InstantVault.SignedReading memory r) internal returns (bool) {
+        bytes32 id = vault.hashOrder(o.order);
         vm.prank(operator);
-        vault.openCalls(_one(o), _one(r));
-        return vault.calls(id) != bytes32(0);
+        vault.openTrades(_one(o), _one(r));
+        return vault.trades(id) != bytes32(0);
     }
 
     function test_deadlineIsInclusive() public {
-        UpDownVault.CallIntent memory it = _intent(alice, 0, 1 * USDT, 30);
+        InstantVault.Order memory it = _order(alice, 0, 1 * USDT, 30);
         it.deadline = uint64(vm.getBlockTimestamp());
-        assertTrue(_opens(_item(it, aliceDeviceKey, 190, 0, 0), _reading(MATCH, seq, 600, 0)));
+        assertTrue(_opens(_fill(it, aliceSessionKey, 190, 0, 0), _reading(MARKET, seq, 600, 0)));
     }
 
     function test_permissionValidUntilIsInclusive() public {
         (address d, uint256 k) = makeAddrAndKey("edge");
         uint256 t = vm.getBlockTimestamp();
-        UpDownVault.Permission memory p = _permission(alice, d, 1);
+        InstantVault.Permission memory p = _permission(alice, d, 1);
         p.validUntil = uint64(t + 100);
         _authorise(p, aliceKey);
         vm.warp(t + 100);
-        assertTrue(_opens(_item(_intent(alice, 0, 1 * USDT, 30), k, 190, 0, 0), _reading(MATCH, seq, 600, 0)));
+        assertTrue(_opens(_fill(_order(alice, 0, 1 * USDT, 30), k, 190, 0, 0), _reading(MARKET, seq, 600, 0)));
         vm.warp(t + 101);
         seq += 1;
-        assertFalse(_opens(_item(_intent(alice, 0, 1 * USDT, 30), k, 190, 0, 0), _reading(MATCH, seq, 600, 0)));
+        assertFalse(_opens(_fill(_order(alice, 0, 1 * USDT, 30), k, 190, 0, 0), _reading(MARKET, seq, 600, 0)));
     }
 
     function test_priceFloorAndCeiling() public {
-        UpDownVault.CallIntent memory it = _intent(alice, 0, 1 * USDT, 30);
-        assertTrue(_opens(_item(it, aliceDeviceKey, 101, 0, 0), _reading(MATCH, seq, 600, 0)));
+        InstantVault.Order memory it = _order(alice, 0, 1 * USDT, 30);
+        assertTrue(_opens(_fill(it, aliceSessionKey, 101, 0, 0), _reading(MARKET, seq, 600, 0)));
         seq += 1;
         assertTrue(
-            _opens(_item(_intent(alice, 0, 1 * USDT, 30), aliceDeviceKey, 500, 0, 0), _reading(MATCH, seq, 600, 0))
+            _opens(_fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 500, 0, 0), _reading(MARKET, seq, 600, 0))
         );
     }
 
     function test_feeAtExactlyBothLimits() public {
-        UpDownVault.CallIntent memory it = _intent(alice, 0, 1 * USDT, 30);
+        InstantVault.Order memory it = _order(alice, 0, 1 * USDT, 30);
         it.maxFeeBps = 100; // ceiling is also 100
-        assertTrue(_opens(_item(it, aliceDeviceKey, 190, 100, 0), _reading(MATCH, seq, 600, 0)));
+        assertTrue(_opens(_fill(it, aliceSessionKey, 190, 100, 0), _reading(MARKET, seq, 600, 0)));
     }
 
-    function test_stakeAtExactlyPerCallMaxAndOneUnit() public {
+    function test_stakeAtExactlyPerTradeMaxAndOneUnit() public {
         assertTrue(
-            _opens(_item(_intent(alice, 0, 100 * USDT, 30), aliceDeviceKey, 190, 0, 0), _reading(MATCH, seq, 600, 0))
+            _opens(_fill(_order(alice, 0, 100 * USDT, 30), aliceSessionKey, 190, 0, 0), _reading(MARKET, seq, 600, 0))
         );
         seq += 1;
-        assertTrue(_opens(_item(_intent(alice, 0, CENT, 30), aliceDeviceKey, 190, 0, 0), _reading(MATCH, seq, 600, 0)));
+        assertTrue(_opens(_fill(_order(alice, 0, CENT, 30), aliceSessionKey, 190, 0, 0), _reading(MARKET, seq, 600, 0)));
     }
 
     function test_dailyLossExactlyAtLimit() public {
-        // Limit 500: five open calls of 100 reach it exactly; one more cent does not fit.
+        // Limit 500: five open trades of 100 reach it exactly; one more cent does not fit.
         for (uint256 k; k < 5; ++k) {
             assertTrue(
                 _opens(
-                    _item(_intent(alice, 0, 100 * USDT, 30), aliceDeviceKey, 190, 0, 0), _reading(MATCH, seq, 600, 0)
+                    _fill(_order(alice, 0, 100 * USDT, 30), aliceSessionKey, 190, 0, 0), _reading(MARKET, seq, 600, 0)
                 )
             );
             seq += 1;
         }
-        assertFalse(_opens(_item(_intent(alice, 0, CENT, 30), aliceDeviceKey, 190, 0, 0), _reading(MATCH, seq, 600, 0)));
+        assertFalse(
+            _opens(_fill(_order(alice, 0, CENT, 30), aliceSessionKey, 190, 0, 0), _reading(MARKET, seq, 600, 0))
+        );
     }
 
     function test_silenceBoundary() public {
         uint256 t = vm.getBlockTimestamp();
         vm.warp(t + 6 hours - 1);
         vm.prank(alice);
-        vm.expectRevert(UpDownVault.OperatorActive.selector);
+        vm.expectRevert(InstantVault.OperatorActive.selector);
         vault.exit();
         vm.warp(t + 6 hours);
         vm.prank(alice);
@@ -853,7 +857,7 @@ contract BoundaryTest is Base {
     }
 }
 
-/// @notice One call at a time, every parameter fuzzed: value is conserved to the wei, the user gets exactly
+/// @notice One trade at a time, every parameter fuzzed: value is conserved to the wei, the user gets exactly
 ///         the engine's payout, and the house never pays more than it locked.
 contract ConservationFuzzTest is Base {
     function setUp() public override {
@@ -861,7 +865,7 @@ contract ConservationFuzzTest is Base {
         _authoriseDefaults();
         vm.prank(admin);
         vault.setFeeBps(500);
-        _fill(alice, aliceDevice, 1_000 * USDT);
+        _deposit(alice, aliceSession, 1_000 * USDT);
     }
 
     function testFuzz_openSettleConserves(
@@ -869,28 +873,28 @@ contract ConservationFuzzTest is Base {
         uint16 price,
         uint16 feeBps,
         bool up,
-        int64 entryLead,
-        int64 settleLead
+        int64 entryLine,
+        int64 settleLine
     ) public {
         stakeCents = bound(stakeCents, 1, 10_000);
         price = uint16(bound(price, 101, 500));
         feeBps = uint16(bound(feeBps, 0, 500));
-        uint256 total0 = _float(alice) + _openStake(alice) + _houseFree() + _houseLocked() + _fees();
+        uint256 total0 = _balance(alice) + _openStake(alice) + _houseFree() + _houseLocked() + _fees();
 
-        Opened memory c = _openOne(alice, aliceDeviceKey, up ? 0 : 1, stakeCents * CENT, price, feeBps, entryLead);
+        Opened memory c = _openOne(alice, aliceSessionKey, up ? 0 : 1, stakeCents * CENT, price, feeBps, entryLine);
         uint256 fee = stakeCents * feeBps / 10_000;
         uint256 net = stakeCents - fee;
         uint256 pay = net * price / 100;
         assertEq(_houseLocked(), (pay - net) * CENT, "locked = liability");
 
-        uint256 floatBefore = _float(alice);
-        _settleOne(c, settleLead);
-        Outcome o = line.outcome(up ? 0 : 1, entryLead, settleLead);
-        uint256 want = o == Outcome.Won ? pay : (o == Outcome.Level ? stakeCents : 0);
-        assertEq(_float(alice) - floatBefore, want * CENT, "user got the rule's amount");
-        assertEq(_fees(), o == Outcome.Level ? 0 : fee * CENT, "fee only on decided calls");
+        uint256 balanceBefore = _balance(alice);
+        _settleOne(c, settleLine);
+        Outcome o = updown.outcome(up ? 0 : 1, entryLine, settleLine);
+        uint256 want = o == Outcome.Won ? pay : (o == Outcome.Tied ? stakeCents : 0);
+        assertEq(_balance(alice) - balanceBefore, want * CENT, "user got the rule's amount");
+        assertEq(_fees(), o == Outcome.Tied ? 0 : fee * CENT, "fee only on decided trades");
         assertEq(_houseLocked(), 0);
-        assertEq(_float(alice) + _openStake(alice) + _houseFree() + _houseLocked() + _fees(), total0, "conserved");
+        assertEq(_balance(alice) + _openStake(alice) + _houseFree() + _houseLocked() + _fees(), total0, "conserved");
         assertEq(usdt.balanceOf(address(vault)), total0, "backed");
     }
 }
@@ -904,20 +908,20 @@ contract LifecycleTest is Base {
         uint256 adminStart = usdt.balanceOf(admin);
         uint256 houseStart = _houseFree();
 
-        _fill(alice, aliceDevice, 100 * USDT);
-        _fill(bob, bobDevice, 100 * USDT);
-        Opened memory a1 = _openOne(alice, aliceDeviceKey, 0, 20 * USDT, 190, 100, 0); // wins
-        Opened memory b1 = _openOne(bob, bobDeviceKey, 0, 30 * USDT, 210, 100, 0); // loses
-        Opened memory a2 = _openOne(alice, aliceDeviceKey, 1, 10 * USDT, 190, 100, 7); // ties
-        Opened memory b2 = _openOne(bob, bobDeviceKey, 1, 15 * USDT, 190, 100, 0); // voided
-        Opened memory a3 = _openOne(alice, aliceDeviceKey, 1, 5 * USDT, 300, 100, 0); // left open
+        _deposit(alice, aliceSession, 100 * USDT);
+        _deposit(bob, bobSession, 100 * USDT);
+        Opened memory a1 = _openOne(alice, aliceSessionKey, 0, 20 * USDT, 190, 100, 0); // wins
+        Opened memory b1 = _openOne(bob, bobSessionKey, 0, 30 * USDT, 210, 100, 0); // loses
+        Opened memory a2 = _openOne(alice, aliceSessionKey, 1, 10 * USDT, 190, 100, 7); // ties
+        Opened memory b2 = _openOne(bob, bobSessionKey, 1, 15 * USDT, 190, 100, 0); // voided
+        Opened memory a3 = _openOne(alice, aliceSessionKey, 1, 5 * USDT, 300, 100, 0); // left open
         _settleOne(a1, 1);
         _settleOne(b1, -1);
         _settleOne(a2, 7);
-        UpDownVault.VoidItem[] memory v = new UpDownVault.VoidItem[](1);
-        v[0] = UpDownVault.VoidItem({id: b2.id, call: b2.rec, label: "cancelled"});
+        InstantVault.VoidItem[] memory v = new InstantVault.VoidItem[](1);
+        v[0] = InstantVault.VoidItem({id: b2.id, trade: b2.rec, reason: "cancelled"});
         vm.prank(operator);
-        vault.voidCalls(v);
+        vault.voidTrades(v);
         vault.withdrawFees();
 
         // a1: net 1,980 x 1.90 = 3,762 back. b1: lost 30. Fees: 20 + 30 cents.
@@ -935,7 +939,7 @@ contract LifecycleTest is Base {
         vault.withdrawHouse(admin, free);
         assertEq(usdt.balanceOf(address(vault)), 0, "nothing stuck in the vault");
 
-        // Alice: +17.62 net on a1 (37.62 back on 20), level a2, a3 refunded.
+        // Alice: +17.62 net on a1 (37.62 back on 20), a2 tied, a3 refunded.
         assertEq(usdt.balanceOf(alice), aliceStart + 1_762 * CENT);
         // Bob: lost 30 on b1, b2 refunded.
         assertEq(usdt.balanceOf(bob), bobStart - 30 * USDT);
@@ -947,7 +951,7 @@ contract LifecycleTest is Base {
 
 /// @notice The rounding fix: with fees rounded up, the fee actually charged must stay within the limits.
 contract FeeRoundsUpLimitTest is Base {
-    function _config() internal view override returns (UpDownVault.Config memory c) {
+    function _config() internal view override returns (InstantVault.Config memory c) {
         c = super._config();
         c.feeRoundsUp = true;
     }
@@ -955,24 +959,24 @@ contract FeeRoundsUpLimitTest is Base {
     function setUp() public override {
         super.setUp();
         _authoriseDefaults();
-        _fill(alice, aliceDevice, 100 * USDT);
+        _deposit(alice, aliceSession, 100 * USDT);
     }
 
     function test_oneCentStakeCannotPayAWholeCentFee() public {
         // 1% of 1 cent rounds up to 1 cent: 100% of the stake. Refused.
-        UpDownVault.CallIntent memory it = _intent(alice, 0, CENT, 30);
+        InstantVault.Order memory it = _order(alice, 0, CENT, 30);
         it.maxFeeBps = 100;
         _openExpectRejected(
-            _one(_item(it, aliceDeviceKey, 190, 100, 0)),
-            _one(_reading(MATCH, seq, 600, 0)),
+            _one(_fill(it, aliceSessionKey, 190, 100, 0)),
+            _one(_reading(MARKET, seq, 600, 0)),
             0,
-            UpDownVault.Refusal.FeeTooHigh
+            InstantVault.Refusal.FeeTooHigh
         );
     }
 
     function test_roundedUpFeeWithinTheLimitsIsTaken() public {
         // 1 USDT at 1%: exactly 1 cent.
-        Opened memory c = _openOne(alice, aliceDeviceKey, 0, 1 * USDT, 190, 100, 0);
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 100, 0);
         _settleOne(c, -1);
         assertEq(_fees(), 1 * CENT);
     }

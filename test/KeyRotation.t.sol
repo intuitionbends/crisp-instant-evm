@@ -2,12 +2,12 @@
 pragma solidity 0.8.28;
 
 import {Base} from "./utils/Base.sol";
-import {UpDownVault} from "../src/UpDownVault.sol";
+import {InstantVault} from "../src/InstantVault.sol";
 
 /// @notice Replacing the operator, oracle and guardian keys: admin only, announced, and possible only after
 ///         `keyChangeDelay` (24 hours, the recommended value, in these tests).
 contract KeyRotationTest is Base {
-    uint8 constant OPERATOR = uint8(UpDownVault.Role.Operator);
+    uint8 constant OPERATOR = uint8(InstantVault.Role.Operator);
 
     address newOperator = makeAddr("newOperator");
     address newGuardian = makeAddr("newGuardian");
@@ -18,15 +18,15 @@ contract KeyRotationTest is Base {
         super.setUp();
         (newOracle, newOracleKey) = makeAddrAndKey("newOracle");
         _authoriseDefaults();
-        _fill(alice, aliceDevice, 100 * USDT);
+        _deposit(alice, aliceSession, 100 * USDT);
     }
 
-    function _propose(UpDownVault.Role role, address key) internal {
+    function _propose(InstantVault.Role role, address key) internal {
         vm.prank(admin);
         vault.proposeKey(role, key);
     }
 
-    function _execute(UpDownVault.Role role) internal {
+    function _execute(InstantVault.Role role) internal {
         vm.prank(admin);
         vault.executeKey(role);
     }
@@ -36,9 +36,9 @@ contract KeyRotationTest is Base {
     function test_proposalIsAnnouncedWithItsTime() public {
         uint64 eta = uint64(vm.getBlockTimestamp() + 24 hours);
         vm.expectEmit(true, false, false, true, address(vault));
-        emit UpDownVault.KeyChangeProposed(UpDownVault.Role.Operator, operator, newOperator, eta);
-        _propose(UpDownVault.Role.Operator, newOperator);
-        (address key, uint64 when) = vault.pendingKeys(UpDownVault.Role.Operator);
+        emit InstantVault.KeyChangeProposed(InstantVault.Role.Operator, operator, newOperator, eta);
+        _propose(InstantVault.Role.Operator, newOperator);
+        (address key, uint64 when) = vault.pendingKeys(InstantVault.Role.Operator);
         assertEq(key, newOperator);
         assertEq(when, eta);
         assertEq(vault.operator(), operator, "nothing changes on proposal");
@@ -46,97 +46,97 @@ contract KeyRotationTest is Base {
 
     function test_cannotTakeEffectBeforeTheDelay() public {
         uint256 t = vm.getBlockTimestamp();
-        _propose(UpDownVault.Role.Operator, newOperator);
+        _propose(InstantVault.Role.Operator, newOperator);
         vm.warp(t + 24 hours - 1);
         vm.prank(admin);
-        vm.expectRevert(abi.encodeWithSelector(UpDownVault.KeyChangeNotReady.selector, uint64(t + 24 hours)));
-        vault.executeKey(UpDownVault.Role.Operator);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.KeyChangeNotReady.selector, uint64(t + 24 hours)));
+        vault.executeKey(InstantVault.Role.Operator);
         vm.warp(t + 24 hours);
         vm.expectEmit(true, false, false, true, address(vault));
-        emit UpDownVault.KeyChanged(UpDownVault.Role.Operator, operator, newOperator);
-        _execute(UpDownVault.Role.Operator);
+        emit InstantVault.KeyChanged(InstantVault.Role.Operator, operator, newOperator);
+        _execute(InstantVault.Role.Operator);
         assertEq(vault.operator(), newOperator);
-        (address key,) = vault.pendingKeys(UpDownVault.Role.Operator);
+        (address key,) = vault.pendingKeys(InstantVault.Role.Operator);
         assertEq(key, address(0), "the proposal is used up");
     }
 
     function test_aNewProposalRestartsTheDelay() public {
         uint256 t = vm.getBlockTimestamp();
-        _propose(UpDownVault.Role.Operator, newOperator);
+        _propose(InstantVault.Role.Operator, newOperator);
         vm.warp(t + 12 hours);
         address other = makeAddr("otherOperator");
-        _propose(UpDownVault.Role.Operator, other);
+        _propose(InstantVault.Role.Operator, other);
         vm.warp(t + 24 hours); // the first proposal's time, not the second's
         vm.prank(admin);
-        vm.expectRevert(abi.encodeWithSelector(UpDownVault.KeyChangeNotReady.selector, uint64(t + 36 hours)));
-        vault.executeKey(UpDownVault.Role.Operator);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.KeyChangeNotReady.selector, uint64(t + 36 hours)));
+        vault.executeKey(InstantVault.Role.Operator);
         vm.warp(t + 36 hours);
-        _execute(UpDownVault.Role.Operator);
+        _execute(InstantVault.Role.Operator);
         assertEq(vault.operator(), other);
     }
 
     function test_cancel() public {
-        _propose(UpDownVault.Role.Guardian, newGuardian);
+        _propose(InstantVault.Role.Guardian, newGuardian);
         vm.expectEmit(true, false, false, true, address(vault));
-        emit UpDownVault.KeyChangeCancelled(UpDownVault.Role.Guardian, newGuardian);
+        emit InstantVault.KeyChangeCancelled(InstantVault.Role.Guardian, newGuardian);
         vm.prank(admin);
-        vault.cancelKey(UpDownVault.Role.Guardian);
+        vault.cancelKey(InstantVault.Role.Guardian);
         vm.warp(vm.getBlockTimestamp() + 3 days);
         vm.prank(admin);
-        vm.expectRevert(UpDownVault.NoPendingKey.selector);
-        vault.executeKey(UpDownVault.Role.Guardian);
+        vm.expectRevert(InstantVault.NoPendingKey.selector);
+        vault.executeKey(InstantVault.Role.Guardian);
         vm.prank(admin);
-        vm.expectRevert(UpDownVault.NoPendingKey.selector);
-        vault.cancelKey(UpDownVault.Role.Guardian);
+        vm.expectRevert(InstantVault.NoPendingKey.selector);
+        vault.cancelKey(InstantVault.Role.Guardian);
         assertEq(vault.guardian(), guardian);
     }
 
     // ------------------------------------------------------------------------------------- each role moves
 
     function test_operatorMoves() public {
-        Opened memory c = _openOne(alice, aliceDeviceKey, 0, 10 * USDT, 190, 0, 0);
-        _propose(UpDownVault.Role.Operator, newOperator);
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 0, 0);
+        _propose(InstantVault.Role.Operator, newOperator);
         vm.warp(vm.getBlockTimestamp() + 24 hours);
-        _execute(UpDownVault.Role.Operator);
+        _execute(InstantVault.Role.Operator);
 
         vm.prank(operator);
-        vm.expectRevert(UpDownVault.NotOperator.selector);
-        vault.fill(alice, aliceDevice, 1);
+        vm.expectRevert(InstantVault.NotOperator.selector);
+        vault.deposit(alice, aliceSession, 1);
 
-        // The new operator settles a call the old one opened, and can recall to the owner.
+        // The new operator settles a trade the old one opened, and can withdraw to the owner.
         operator = newOperator;
         _settleOne(c, 1);
-        assertEq(_float(alice), 90 * USDT + 19 * USDT);
+        assertEq(_balance(alice), 90 * USDT + 19 * USDT);
         vm.prank(newOperator);
-        vault.recall(alice, 1);
+        vault.withdraw(alice, 1);
     }
 
     function test_oracleMoves() public {
-        Opened memory c = _openOne(alice, aliceDeviceKey, 0, 10 * USDT, 190, 0, 0);
-        _propose(UpDownVault.Role.Oracle, newOracle);
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 0, 0);
+        _propose(InstantVault.Role.Oracle, newOracle);
         vm.warp(vm.getBlockTimestamp() + 24 hours);
-        _execute(UpDownVault.Role.Oracle);
+        _execute(InstantVault.Role.Oracle);
 
         // Readings from the old oracle are no longer accepted.
-        UpDownVault.SignedReading[] memory rs = _two(_reading(MATCH, seq, 629, 0), _reading(MATCH, seq + 1, 630, 9));
-        UpDownVault.SettleItem[] memory items = new UpDownVault.SettleItem[](1);
-        items[0] = UpDownVault.SettleItem({id: c.id, call: c.rec, evidence: _idx(0, 1)});
+        InstantVault.SignedReading[] memory rs = _two(_reading(MARKET, seq, 629, 0), _reading(MARKET, seq + 1, 630, 9));
+        InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UpDownVault.BadReading.selector, 0));
-        vault.settleCalls(items, rs);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 0));
+        vault.settleTrades(items, rs);
 
-        // The new oracle's readings settle the call opened on the old oracle's reading.
+        // The new oracle's readings settle the trade opened on the old oracle's reading.
         oracleKey = newOracleKey;
         _settleOne(c, 9);
-        assertEq(vault.calls(c.id), bytes32(uint256(1)));
+        assertEq(vault.trades(c.id), bytes32(uint256(1)));
     }
 
     function test_guardianMoves() public {
-        _propose(UpDownVault.Role.Guardian, newGuardian);
+        _propose(InstantVault.Role.Guardian, newGuardian);
         vm.warp(vm.getBlockTimestamp() + 24 hours);
-        _execute(UpDownVault.Role.Guardian);
+        _execute(InstantVault.Role.Guardian);
         vm.prank(guardian);
-        vm.expectRevert(UpDownVault.NotGuardian.selector);
+        vm.expectRevert(InstantVault.NotGuardian.selector);
         vault.pause();
         vm.prank(newGuardian);
         vault.pause();
@@ -149,7 +149,7 @@ contract KeyRotationTest is Base {
         uint256 t = vm.getBlockTimestamp();
         vm.prank(guardian);
         vault.pause();
-        _propose(UpDownVault.Role.Guardian, newGuardian);
+        _propose(InstantVault.Role.Guardian, newGuardian);
         for (uint256 d = 1; d <= 2; ++d) {
             vm.prank(admin);
             vault.unpause();
@@ -157,32 +157,32 @@ contract KeyRotationTest is Base {
             vault.pause();
             vm.warp(t + d * 12 hours);
         }
-        _execute(UpDownVault.Role.Guardian);
+        _execute(InstantVault.Role.Guardian);
         vm.prank(admin);
         vault.unpause();
         vm.prank(guardian);
-        vm.expectRevert(UpDownVault.NotGuardian.selector);
+        vm.expectRevert(InstantVault.NotGuardian.selector);
         vault.pause();
     }
 
     function test_rotationWorksWhilePaused() public {
         vm.prank(guardian);
         vault.pause();
-        _propose(UpDownVault.Role.Operator, newOperator);
+        _propose(InstantVault.Role.Operator, newOperator);
         vm.warp(vm.getBlockTimestamp() + 24 hours);
-        _execute(UpDownVault.Role.Operator);
+        _execute(InstantVault.Role.Operator);
         assertEq(vault.operator(), newOperator);
     }
 
     function test_rotationDoesNotResetTheExitClock() public {
         uint256 t = vm.getBlockTimestamp();
-        _propose(UpDownVault.Role.Operator, newOperator);
+        _propose(InstantVault.Role.Operator, newOperator);
         vm.warp(t + 24 hours);
-        _execute(UpDownVault.Role.Operator);
+        _execute(InstantVault.Role.Operator);
         // The new operator has done nothing; the old one was last active at t. Users can exit.
         vm.prank(alice);
         vault.exit();
-        assertEq(_float(alice), 0);
+        assertEq(_balance(alice), 0);
     }
 
     // ------------------------------------------------------------------------------------------ refusals
@@ -191,66 +191,66 @@ contract KeyRotationTest is Base {
         address[3] memory who = [operator, guardian, makeAddr("anyone")];
         for (uint256 k; k < 3; ++k) {
             vm.startPrank(who[k]);
-            vm.expectRevert(UpDownVault.NotAdmin.selector);
-            vault.proposeKey(UpDownVault.Role.Operator, who[k]);
-            vm.expectRevert(UpDownVault.NotAdmin.selector);
-            vault.cancelKey(UpDownVault.Role.Operator);
-            vm.expectRevert(UpDownVault.NotAdmin.selector);
-            vault.executeKey(UpDownVault.Role.Operator);
+            vm.expectRevert(InstantVault.NotAdmin.selector);
+            vault.proposeKey(InstantVault.Role.Operator, who[k]);
+            vm.expectRevert(InstantVault.NotAdmin.selector);
+            vault.cancelKey(InstantVault.Role.Operator);
+            vm.expectRevert(InstantVault.NotAdmin.selector);
+            vault.executeKey(InstantVault.Role.Operator);
             vm.stopPrank();
         }
     }
 
     function test_revert_zeroKey() public {
         vm.prank(admin);
-        vm.expectRevert(UpDownVault.ZeroAddress.selector);
-        vault.proposeKey(UpDownVault.Role.Oracle, address(0));
+        vm.expectRevert(InstantVault.ZeroAddress.selector);
+        vault.proposeKey(InstantVault.Role.Oracle, address(0));
     }
 
     function test_revert_executeWithNothingProposed() public {
         vm.prank(admin);
-        vm.expectRevert(UpDownVault.NoPendingKey.selector);
-        vault.executeKey(UpDownVault.Role.Oracle);
+        vm.expectRevert(InstantVault.NoPendingKey.selector);
+        vault.executeKey(InstantVault.Role.Oracle);
     }
 
     function test_revert_operatorAndOracleMustDiffer() public {
         vm.startPrank(admin);
-        vm.expectRevert(UpDownVault.RolesMustDiffer.selector);
-        vault.proposeKey(UpDownVault.Role.Operator, oracle);
-        vm.expectRevert(UpDownVault.RolesMustDiffer.selector);
-        vault.proposeKey(UpDownVault.Role.Oracle, operator);
+        vm.expectRevert(InstantVault.RolesMustDiffer.selector);
+        vault.proposeKey(InstantVault.Role.Operator, oracle);
+        vm.expectRevert(InstantVault.RolesMustDiffer.selector);
+        vault.proposeKey(InstantVault.Role.Oracle, operator);
         vm.stopPrank();
     }
 
     /// Both keys proposed as the same new address: the first to take effect blocks the second.
     function test_revert_operatorAndOracleMustDifferAtExecution() public {
         address shared = makeAddr("shared");
-        _propose(UpDownVault.Role.Operator, shared);
-        _propose(UpDownVault.Role.Oracle, shared);
+        _propose(InstantVault.Role.Operator, shared);
+        _propose(InstantVault.Role.Oracle, shared);
         vm.warp(vm.getBlockTimestamp() + 24 hours);
-        _execute(UpDownVault.Role.Oracle);
+        _execute(InstantVault.Role.Oracle);
         vm.prank(admin);
-        vm.expectRevert(UpDownVault.RolesMustDiffer.selector);
-        vault.executeKey(UpDownVault.Role.Operator);
+        vm.expectRevert(InstantVault.RolesMustDiffer.selector);
+        vault.executeKey(InstantVault.Role.Operator);
         assertEq(vault.operator(), operator);
     }
 
     function test_revert_constructorChecks() public {
-        UpDownVault.Config memory c = _config();
+        InstantVault.Config memory c = _config();
         c.keyChangeDelay = 0;
-        vm.expectRevert(UpDownVault.BadConfig.selector);
+        vm.expectRevert(InstantVault.BadConfig.selector);
         _newVault(c);
         c = _config();
         c.oracle = c.operator;
-        vm.expectRevert(UpDownVault.RolesMustDiffer.selector);
+        vm.expectRevert(InstantVault.RolesMustDiffer.selector);
         _newVault(c);
     }
 
     function testFuzz_nobodyButTheAdminRotates(address who, uint8 roleSeed, address key) public {
         vm.assume(who != admin && key != address(0));
-        UpDownVault.Role role = UpDownVault.Role(roleSeed % 3);
+        InstantVault.Role role = InstantVault.Role(roleSeed % 3);
         vm.prank(who);
-        vm.expectRevert(UpDownVault.NotAdmin.selector);
+        vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.proposeKey(role, key);
     }
 }

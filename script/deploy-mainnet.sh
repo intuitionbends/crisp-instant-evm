@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploys LineModule and UpDownVault v2 to BSC mainnet (chain 56), on BSC USDT, from a Foundry keystore.
+# Deploys UpDownModule and InstantVault v3 to BSC mainnet (chain 56), on BSC USDT, from a Foundry keystore.
 # Nothing here holds a key: role addresses come from the environment, and the keystore asks for its password.
 #
 #   VAULT_ADMIN=0x<Safe> VAULT_GUARDIAN=0x... VAULT_OPERATOR=0x... VAULT_ORACLE=0x... VAULT_FEE_RECIPIENT=0x... \
@@ -22,12 +22,12 @@ echo "Deployer $DEPLOYER: $(cast balance "$DEPLOYER" --ether --rpc-url "$RPC") B
 echo "Admin $VAULT_ADMIN has $( [ "$(cast code "$VAULT_ADMIN" --rpc-url "$RPC")" = "0x" ] && echo "no code (a plain wallet, not a Safe)" || echo "code (a contract, as a Safe should)")"
 echo
 echo "== Simulation against mainnet (nothing is sent)"
-forge script script/DeployUpDownVault.s.sol --rpc-url "$RPC" --sender "$DEPLOYER"
+forge script script/DeployInstantVault.s.sol --rpc-url "$RPC" --sender "$DEPLOYER"
 echo
 read -r -p "Type DEPLOY to broadcast these two contracts to BSC mainnet: " answer
 [ "$answer" = "DEPLOY" ] || { echo "Nothing sent."; exit 1; }
-forge script script/DeployUpDownVault.s.sol --rpc-url "$RPC" --keystore "${DEPLOYER_KEYSTORE/#\~/$HOME}" --sender "$DEPLOYER" --broadcast --slow
+forge script script/DeployInstantVault.s.sol --rpc-url "$RPC" --keystore "${DEPLOYER_KEYSTORE/#\~/$HOME}" --sender "$DEPLOYER" --broadcast --slow
 echo
-echo "Deployed. The record is in broadcast/DeployUpDownVault.s.sol/56/run-latest.json."
+echo "Deployed. The record is in broadcast/DeployInstantVault.s.sol/56/run-latest.json."
 echo "Next, from the Safe: USDT approve(vault, amount) and vault.fundHouse(amount); vault.setFeeBps(100)."
 echo "Then verify the source on BscScan (Standard-JSON-Input, v0.8.28+commit.7893614a), as for testnet."
