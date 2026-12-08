@@ -30,9 +30,24 @@ v1 needs fewer to fit EIP-170's 24,576-byte limit (see Not verified). `forge-std
 
 ## Deployments
 
-**BSC testnet (chain 97), InstantVault v1 (pools per event)**: see [the record](deployments/bsc-testnet-instant-v1.json).
-Module 1 is the testnet UpDownModule below, reused (it holds no reference to any vault). The deployer is the admin,
-guardian, fee recipient and, on testnet only, the allocator; the operator and oracle are the testnet keys below.
+**BSC testnet (chain 97), InstantVault v1 (pools per event)**, deployed 2026-12-08 17:06 UTC from `4aa433e`, on the same
+test USDT. Module 1 is the testnet UpDownModule below, reused (it holds no reference to any vault). The deployer is the
+admin, guardian, fee recipient and, on testnet only, the allocator; the operator and oracle are the testnet keys below.
+Record: [deployments/bsc-testnet-instant-v1.json](deployments/bsc-testnet-instant-v1.json).
+
+| Contract | Address |
+|---|---|
+| InstantVault v1 | [`0x7355254CE6B801F24E5521736f6D4EA9A0746721`](https://testnet.bscscan.com/address/0x7355254CE6B801F24E5521736f6D4EA9A0746721) |
+| UpDownModule (module 1, reused) | [`0xDEE7738339020665231Fd8dC5Bab52aF0D21981c`](https://testnet.bscscan.com/address/0xDEE7738339020665231Fd8dC5Bab52aF0D21981c) |
+
+**End to end on it** (`script/testnet-e2e.sh`, 2026-12-08 17:32 to 17:34 UTC): 40 transactions, all successful. Pools for
+two events open at once; one batch filled two trades on each, each on its own event's reading, and refused three orders
+on chain in the same batch (24 `PoolClosed` for an event with no pool, 15 `WrongMarket` for an order of one event naming
+the other's reading, 10 `HouseShort` on the small pool while the other could have paid); a top-up and a sweep; one settle
+batch across both events (each pool paid its winner and kept its loser's stake, fees per pool); a void; fees swept, both
+pools closed, every player withdrawn, the fees paid out. At the end the vault's tUSDT (2,000.90) equalled its books
+(treasury 2,000.90, no pool, no balance, no fee) exactly. The transactions are in the record. Exit and `releaseStale`
+need six hours of operator silence on these settings, so they were left to the unit, invariant and fork tests.
 
 **BSC mainnet (chain 56), the launch vault**, deployed 2026-12-06 from `84c7441` (EIP-712 version `3`), with a Safe as
 admin: InstantVault [`0x032133F278A04203935358f1C810190BB9Cb19Da`](https://bscscan.com/address/0x032133F278A04203935358f1C810190BB9Cb19Da#code)

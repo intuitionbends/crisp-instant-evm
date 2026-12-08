@@ -1,0 +1,74 @@
+{
+  "network": "BSC testnet",
+  "chainId": 97,
+  "version": "InstantVault v1, one pool per event (EIP-712 domain InstantVault version 1)",
+  "deployedAt": "2026-12-08T17:06:04Z",
+  "sourceCommit": "4aa433e (src/InstantVault.sol unchanged since; deployed with script/deploy-testnet.sh at e2b2b46)",
+  "compiler": "solc 0.8.28, via_ir, optimizer 800 runs, evm cancun",
+  "deployer": "0x599db79A2f192A14bfef857462025014305AB33c",
+  "contracts": {
+    "InstantVault": {
+      "address": "0x7355254CE6B801F24E5521736f6D4EA9A0746721",
+      "creationTx": "0x36753807872907d9d52d05cee208f8f26a3063dd1a3aa9e42780b6b3de3e3856",
+      "block": 147314896,
+      "gasUsed": 5289905,
+      "runtimeBytes": 23028,
+      "codehash": "0x4f6ecda513a46bc180009fda1018d80b20945265435d8aab6d0890dc8c28414d",
+      "domainSeparator": "0x0fe0142584934a483d7bced548c35e7832b1e7a888b494d810583fcfb9789e37",
+      "modules": { "1": "UpDownModule, reused" },
+      "sourcify": "not published"
+    },
+    "UpDownModule": {
+      "address": "0xDEE7738339020665231Fd8dC5Bab52aF0D21981c",
+      "note": "The module 1 deployed for the testnet launch build (deployments/bsc-testnet-v3.json), reused: it holds no reference to any vault. Code hash 0xf1c80d2a347f22fc4f64e058d0e754e17fec9e59b540432f39828f41f639cba9, the same as mainnet's module 1; caps 20 s and 3 readings."
+    },
+    "TestUSDT": {
+      "address": "0x6e1A88AD2cD18f3dA0f79FF14D20D939f8b74570",
+      "note": "The same test USDT as every earlier testnet deploy. Anyone may mint."
+    }
+  },
+  "roles": {
+    "admin": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "guardian": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "allocator": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "feeRecipient": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "operator": "0xD97d8C0451FCC2ef4078cdE3628fCd3Aa12220bF",
+    "oracle": "0x9596702B27dD4b8F126c21383e298363410e9487",
+    "note": "On testnet the deployer is also the allocator (the vault only requires the allocator to differ from the operator and the oracle). Mainnet gets an allocator key of its own."
+  },
+  "settings": { "unit": "1e16 (one cent)", "feeLimitBps": 500, "feeBpsAtDeploy": 0, "maxPriceX100": 1000, "silenceSeconds": 21600, "dayOffsetSeconds": 28800, "keyChangeDelay": 86400, "moduleGasLimit": 200000 },
+  "endToEnd": {
+    "by": "script/testnet-e2e.sh (script/TestnetE2E.s.sol) at 7908244, with the deployer, operator and oracle keystores; four fresh test players whose keys were drawn in memory for the run and never stored",
+    "ranAt": "2026-12-08T17:32:49Z to 17:34:14Z, blocks 147318457 to 147318646",
+    "result": "40 of 40 transactions successful; the script's checks passed in simulation and the final state was read back from the chain",
+    "gasUsed": 2760071,
+    "events": { "A": "0x00000000000000000000000000000000000000000000000000000000000dbba1 (900001)", "B": "0x00000000000000000000000000000000000000000000000000000000000dbba2 (900002)", "C": "900003, never opened" },
+    "steps": [
+      "the admin funded the treasury with 2,000 tUSDT and set the fee to 1%; the allocator opened pool A with 1,000 and pool B with 30",
+      "four players: gas, tUSDT, approval; the operator recorded their permissions and deposited 50 each",
+      "one fill batch: two trades on A and two on B, each on its own event's reading, both pools open at once; refused on chain in the same batch: index 4 with 24 PoolClosed (event C has no pool), index 5 with 15 WrongMarket (an A order naming B's reading), index 6 with 10 HouseShort (40 tUSDT on B, which held 25.75 free, while A held 991.20)",
+      "the allocator topped B up by 20 and swept 100 of A's free money back to the treasury",
+      "one settle batch across both events: A's line rose (Up won, Down lost), B's fell (Up lost, Down won); each pool paid its winner and kept its loser's stake; fees 9 cents in A, 5 in B",
+      "a fifth trade on B voided with reason e2e_void",
+      "the allocator swept A's fees and closed A and B (free money to the treasury, fees to the fee balance); the operator withdrew every player's balance to their wallet; the fees (14 cents) were paid to the fee recipient"
+    ],
+    "finalState": "pools A, B and C closed with zero books; treasury 2,000.90 tUSDT (the pools' net +0.90: A -0.49, B +1.39); fee balance 0; vault tUSDT balance 2,000.90 = treasury + pools + players + fees",
+    "txs": {
+      "fundHouse": "0x4b282bcefb126fdc5c02126dc46885f8c8d3fd623dbb1b2c592da27c60e4bf04",
+      "setFeeBps": "0xf0254ad0e494c93a73ddbbe9447a32e5b6f866a06a4cd5b691951a8b4983c4f7",
+      "openPoolA": "0x896d5d08c4800b33aff2b913baacb5fc55a45a7c258388a07f515c734ea0be40",
+      "openPoolB": "0x4358aae13f466ef2f2777ca81d2fe5936f7cd7226838cd5539de8fd0c6ab4191",
+      "openTradesWithRefusals": "0xaa9a97814ad88d9247c1761dc85dc8ffdc781169e9fd5f9d7373fcf4e212a410",
+      "fundPoolB": "0xddffda0be4eee31d2040a19bd134d7e880de63244287c6f6f56038ee5c029c2c",
+      "sweepPoolA": "0x29263336dcdb6c585ac51ec7c688c48b18c13d52fced743027574d3b25345515",
+      "settleTradesAcrossAandB": "0xbdd738781847dd03b3875ff4554a0964f23ead1a0293494fced616094c22abb8",
+      "openTradeToVoid": "0xa29eb77d4d82af0be53713e2b899a87b6bf177bf6fe5e64d4534cc5e7eee97cf",
+      "voidTrades": "0xa7d82b2fc403b4064ebbabbb136e6889a261750d56f3e77a3bab7e09bc63f5e8",
+      "sweepPoolAFees": "0x5f1231ad7a724100b68b98a4711cfef230f5c6ba0c80e6006ec7d8dfb3431daa",
+      "closePoolA": "0x8c14ccdf73660783decfe3cc0f1716e3b458af1131a0c11342585f871da40aa0",
+      "closePoolB": "0xd92148ba70a9e23561cdfe2c772f4df009986d676b71c588d17cafd055349e59",
+      "withdrawFees": "0x7ad9223e67a34e38938f02d0af24ce6ff93e71673440e500db3f7dbef8432718"
+    },
+    "notCovered": "exit by silence and releaseStale need 6 hours of operator silence on this vault (production settings); they are covered by the unit, invariant and fork tests (test/fork/run.sh exits a real Kernel account on a copy of mainnet and releases its trade)"
+  }
+}

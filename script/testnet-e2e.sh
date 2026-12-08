@@ -7,6 +7,8 @@
 #                                        Asks for three keystore passwords, in this order: deployer (admin and
 #                                        allocator), operator, oracle.
 # Run from the repository root. The test players' keys are drawn at random in memory for each run and never stored.
+# A rehearsal also writes forge's broadcast logs under broadcast/*/97/ (git-ignored), beside the real runs': the real
+# deploy and end to end are recorded in deployments/bsc-testnet-instant-v1.json.
 # Gas limits are 3x forge's estimate: the vault refuses to call a module unless the module's whole gas allowance
 # (200,000) is left, which gas used alone does not show, so a settle sized from gas used runs short on chain.
 set -euo pipefail
