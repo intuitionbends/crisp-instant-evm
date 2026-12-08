@@ -11,7 +11,10 @@
 # (200,000) is left, which gas used alone does not show, so a settle sized from gas used runs short on chain.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-TESTNET_RPC=https://bsc-testnet-dataseed.bnbchain.org
+# PublicNode, not the BNB dataseed: forge pins a block before it asks for the passwords and simulates against that
+# block's state afterwards, and the dataseed serves only about a minute of past state (it answered "missing trie node"
+# once the passwords took longer). PublicNode serves at least 3,000 blocks (~20 minutes) back.
+TESTNET_RPC=https://bsc-testnet-rpc.publicnode.com
 
 if [ "${1:-}" = "rehearse" ]; then
   PORT=8557
