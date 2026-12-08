@@ -12,7 +12,12 @@ replace the independent audit the plan requires before mainnet.
 > **v3 (5 December 2026)** is v2 renamed to the Instant Markets glossary: `UpDownVault` is now `InstantVault`,
 > `LineModule` is `UpDownModule`, a call is a trade, an intent an order, a float a balance. Nothing else changed. The
 > findings below keep the names of the code they reviewed; "v3: names only" at the end maps every name and says how
-> the rename was checked.
+> the rename was checked. v3 is the **launch vault** on BSC mainnet (6 December 2026).
+>
+> **InstantVault v1: pools per event (8 December 2026)** replaces the launch vault's one house pool with one pool per
+> event, a treasury and a new allocator role, and binds every reading and order to an event. The owner named it v1
+> (EIP-712 version `1`); the development count above (v1 to v3) is history. Its new surface is reviewed in
+> "InstantVault v1: pools per event" at the end, with findings V1-01 to V1-09.
 
 - **Source reviewed:** `src/UpDownVault.sol`, SHA-256 `60692fc76295dd2f…` after the fixes and the key rotation below.
   This is the source as first committed, in `e047d95`.
@@ -418,3 +423,132 @@ How the rename was checked:
 
 The findings above stand as written, under their v2 names. A-05 (the operator can void or hold a trade after it
 knows the result) is still open.
+
+## InstantVault v1: pools per event
+
+On 8 December 2026 the owner decided that both chains move from one house pool to **one pool per event**, so each
+event's cap is enforced by the contract and not only by the engine's loss budget. The launch vault has no upgrade
+path, so this is a new contract, named **InstantVault v1** by the owner (EIP-712 version `1`). This section reviews
+everything that changed against the launch vault (`84c7441`): the source diff line by line, each new path against
+each party, and the tests that back each conclusion. Like the rest of this document it is an internal review, not
+the independent audit.
+
+- **Source reviewed:** `src/InstantVault.sol` at `4aa433e` ("InstantVault v1: one pool per event"), against
+  `84c7441`. `src/RuleModule.sol` and `src/modules/UpDownModule.sol` are unchanged, and module 1 is reused as
+  deployed (code hash `0xf1c80d2a…f639cba9` on mainnet and testnet).
+- **Settings:** solc 0.8.28, `via_ir`, optimizer 800 runs (was 10,000; see V1-08).
+- **Slither was not run on v1**: it is not installed on the machine that built it, and installing it was not part of
+  this work. Run it (as for v1 to v3) before the mainnet deploy.
+
+### What changed, and what stops each way it could go wrong
+
+| Change | What could go wrong | What stops it | Tests |
+|---|---|---|---|
+| The house became the **treasury**; `fundHouse` and `withdrawHouse` act on it | The admin reaches pool or player money | `withdrawHouse` is bounded by the treasury alone; a pool's free money only returns to the treasury through the allocator, and locked money never moves | `AdminTest`, `test_adminCannotReachBalancesPoolsOrWithdraw`, invariant `matchesShadowLedger` |
+| **Pools**, one slot each (`freeUnits`, `lockedUnits`, `feeUnits`, `openTrades`, `open`) | A trade draws on another event's money; books drift | `_open` reads only the order's pool; settle, void and stale release write only the record's pool, and the record is the hash stored at open; checked conversions (`_u64`) revert rather than wrap | `PoolIsolationTest`, invariants `booksEqualTokenBalance`, `lockedMatchesEachEventsTrades`, `closedPoolsHoldNothing` |
+| The **allocator** moves free money between treasury and pools | It moves locked money, or money out of the vault, or acts as another role | Its four functions transfer no token; `sweepPool` is bounded by free money; `closePool` needs no open trade and nothing locked; `openPool` refuses an open pool (which would wipe its books) and the zero id; the role is behind the key-change delay and never the operator's or oracle's key | `PoolLifecycleTest`, `AllocatorLimitsTest` (fuzzed), `KeyRotation`, handler's `attackAllocator` |
+| **Event binding**: `Order.eventId`, `EventReading`, `_gather` checks event and market | A trade opens on, or is settled with, another event's readings | The order's event is inside the session key's signature and the trade's id; every reading's event is inside the oracle's signature; `_gather` refuses any reading whose event or market is not the trade's (`WrongMarket`) | `test_revert_readingOfAnotherEvent`, `test_revert_evidenceOfAnotherEvent`, `test_revert_settleOnAnotherEventsEvidence`, handler's `attackCrossEvent` and forged settle moved to another event |
+| **Exit** no longer releases house money; **`releaseStale`** (anyone) | A handed-back trade's lock is lost, released twice, or paid to someone | The record stays stored (hash) until released; release needs the matching record and a stale epoch, marks it `DONE`, and only moves money from the pool's locked to its free part; settle and void of a stale trade do the same | `test_staleAfterExitIsSkippedAndReleased`, `StalePoolsTest`, `test_releaseStaleByAnyone`, handler's `releaseStale` and `settleOrVoidStale` |
+| **Fees per pool**, moved at sweep and close | Fees lost or paid twice | Fees accrue in the trade's pool and move whole at a sweep or a close; `withdrawFees` pays only the fee balance | `test_feesMoveAtSweepAndClose`, invariant `matchesShadowLedger` |
+| **Refusals** 23 (reserved) and 24 `PoolClosed`, checked after `DailyLossLimit`, before `HouseShort` | Numbers drift from the engine's map or the Solana vault | Appended only; the order is fixed and shared with Solana | `test_poolChecksComeAfterDailyLossAndBeforeTheModule` |
+
+No new external call was added: pool moves and `releaseStale` call nothing, so they add no re-entry path. Pool moves
+and `releaseStale` work while paused, by design: a paused vault can still return pool money to the treasury, and the
+admin can still withdraw the treasury.
+
+### Findings
+
+| ID | Severity | Finding | Status |
+|---|---|---|---|
+| V1-01 | Info (trust) | The allocator decides each event's cap: it can fund one pool with the whole treasury | By design; monitor `PoolFunded` |
+| V1-02 | Low (trust) | A stolen allocator key can sweep or close every idle pool, stopping new trades until it is rotated out | Accepted, as A-06 |
+| V1-03 | Info | An exit leaves its trades' locks in their pools until someone releases them | By design (owner's decision) |
+| V1-04 | Info | A trade can lock nothing (99 cents at 1.01) and still needs its pool | Handled: pools count open trades |
+| V1-05 | Info | The vault checks that orders and readings agree on the event, not that the event is right | Documented |
+| V1-06 | Info | `TradeSkipped` carries no event id | Documented |
+| V1-07 | Info | A batch's gas limit must leave the module's whole allowance at each module call | Documented (unchanged from the launch vault) |
+| V1-08 | Info | 800 optimizer runs to fit the size limit: 1,548 bytes of margin, about 500 gas more per trade | Documented |
+| V1-09 | Info | Fees wait in a pool until it is swept or closed | By design; `sweepPool(id, 0)` moves them |
+
+**V1-01 · Info (trust) · The allocator decides each event's cap.** Isolation holds per pool, but the size of each
+pool is the allocator's choice: it can open or fund one event's pool with the whole treasury. Alone it cannot lose
+anything (it cannot fill, settle or void). Together with a misbehaving operator and oracle, a pool's size is what is
+at stake, as the whole house was in the launch vault. Keep the allocator a key of its own (enforced: never the
+operator's or oracle's), have the console alert on `PoolOpened` and `PoolFunded` above a threshold, and fund pools to
+the engine's per-event budget, not more.
+
+**V1-02 · Low (trust) · A stolen allocator key stops new trades.** It can sweep every pool's free money back to the
+treasury and close idle pools, so new orders refuse `HouseShort` or `PoolClosed` until the admin rotates the key
+(24 hours). Nothing is lost: swept money is in the treasury, which the admin can withdraw to the Safe, and locked
+money stays where it is. Pausing does not stop pool moves (they are bookkeeping); it does stop fills. This is the
+same window A-06 accepts for the other keys.
+
+**V1-03 · Info · An exit leaves its trades' locks in their pools.** The owner chose this over releasing at exit (which
+would need a per-player, per-event tally costing about 5,000 gas on every open and settle, or an exit that takes
+every open trade's record). Until released, a pool counts the trade as open, its free money is lower by the trade's
+liability, and it cannot close. Anyone can release (`releaseStale`, with the record from `TradeOpened`), and the
+operator's next settle or void of the trade releases it too. Custody is never at stake: the player was paid at exit,
+and the lock only moves within its own pool. On Solana the same rule means a stale slot is not reused until released.
+
+**V1-04 · Info · A trade that locks nothing still needs its pool.** With the fee and price rounding, a stake under a
+dollar at 1.01 pays back no more than its stake, so its liability is 0 and `HouseShort` cannot refuse it. It still
+needs an open pool (`PoolClosed` otherwise), counts in `openTrades`, and keeps its pool from closing; its settle then
+moves money only within that pool. Without the count, a pool could close under such a trade and its loss or fee would
+land in a closed pool. Tested (`test_revert_closeWithAZeroLiabilityTrade`).
+
+**V1-05 · Info · The vault checks that orders and readings agree on the event, not that the event is right.** A
+trade's event is what its order says (signed by the session key) and what its readings say (signed by the oracle);
+the vault refuses any disagreement. If the engine itself put a market under the wrong event, consistently for both,
+its trades would draw on that event's pool. The engine must give each market one event (INTEGRATION-V1.md).
+
+**V1-06 · Info · `TradeSkipped` carries no event id.** An already-final trade's record is no longer stored (only a
+marker), so a skip cannot check the record handed back. The chain sink takes a trade's event from its `TradeOpened`;
+a stale release also emits `StaleReleased` with the event id.
+
+**V1-07 · Info · A batch's gas limit must leave the module's whole allowance at each call.** `_callModule` reverts
+`NotEnoughGas` unless `moduleGasLimit` (200,000) and its 1/63 can be forwarded, so a settle sized from gas used alone
+runs short on chain. The testnet rehearsal hit exactly this with forge's default estimate (130% of gas used); the end
+to end uses 300%. Unchanged from the launch vault, whose operator already sizes batch gas from an estimate; noted for
+the integration.
+
+**V1-08 · Info · 800 optimizer runs.** At the launch vault's 10,000 runs v1 is 27,062 bytes, over EIP-170's 24,576. At
+800 runs it is 23,028 (1,548 bytes of margin, the launch vault's was 1,598); from 900 runs the compiler inlines past
+the limit. The launch vault rebuilt at 800 runs costs about 500 gas more per open and 400 per settle. A further feature
+will need code moved out.
+
+**V1-09 · Info · Fees wait in a pool until it is swept or closed.** `withdrawFees` pays only the fee balance, so fees
+of a pool still open are not withdrawable until the allocator sweeps it (`sweepPool(id, 0)` moves only the fees) or
+closes it. This is the shared spec (on Solana, writing the vault-wide balance every batch would serialise batches).
+
+### How it was checked
+
+- **Tests:** 282 pass. Every launch-vault suite was ported (unit, modules, rule parity, EIP-712, gas, key rotation,
+  audit, invariant and fork) and extended; `test/Pools.t.sol` (26) is new. The EIP-712 fixtures were rewritten for
+  version 1 (`Order.eventId`, `EventReading` as the primary type with `Reading` nested) and signed again with
+  `cast wallet sign --data` (alloy's EIP-712); the vault's digests recover the signer.
+- **Invariants:** three events with the allocator opening, topping up, sweeping and closing pools; exits handing
+  trades back; releases by anyone and by settle or void; and the attacks listed in the README. All six invariants hold
+  at 256 runs × 100 calls with no reverts, and at 2,000 runs × 150 calls (300,000 calls per invariant, no reverts).
+  A 3,000-call sequence reaches every action (pool closes and refused closes, stale releases, closed-pool and
+  short-pool refusals, cross-event and allocator attacks).
+- **Fuzz:** every fuzz test at 20,000 runs, all passing, including the allocator fuzz (no token and no locked money
+  moves, whatever the allocator calls) and the access-control fuzz, which now covers the four pool functions.
+- **A real Kernel account:** `test/fork/run.sh` deploys v1 with the deploy script on a local copy of BSC mainnet,
+  reusing the real module 1, and runs a Kernel 0.3.1 account with real USDT through two race pools at once, the pool
+  refusals, voids, pool moves, an exit with a trade open and its release, and closing both pools until the vault is
+  empty. Every check passes.
+- **BSC testnet:** the end to end (`script/testnet-e2e.sh`) with two events open at once; see the README and
+  `deployments/bsc-testnet-instant-v1.json`.
+
+The launch vault's findings above still stand for v1 as written (A-05 is still open; A-07's fee redirection now
+applies to fees once swept or closed into the fee balance).
+
+### Before the v1 mainnet deploy
+
+1. An independent audit, covering v1 (the plan's gate).
+2. Slither on v1, triaged as for the earlier versions.
+3. The engine, crisp-trading and the console speaking v1 (INTEGRATION-V1.md), and their testnet run against the v1
+   testnet vault.
+4. The allocator's mainnet key made in the owner's terminal, as the other role keys were; console alerts on pool
+   moves (V1-01, V1-02).
+5. The migration in MIGRATION-V1.md.

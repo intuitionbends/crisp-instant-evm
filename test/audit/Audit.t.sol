@@ -741,7 +741,7 @@ contract PauseMatrixTest is Base {
 /// @notice Fuzzed callers against every role-gated function.
 contract AccessControlFuzzTest is Base {
     function testFuzz_onlyTheRoleMayCall(address who) public {
-        vm.assume(who != operator && who != admin && who != guardian);
+        vm.assume(who != operator && who != admin && who != guardian && who != allocator);
         InstantVault.Permission memory p = _permission(alice, aliceSession, 1);
         vm.startPrank(who);
         vm.expectRevert(InstantVault.NotOperator.selector);
@@ -770,6 +770,14 @@ contract AccessControlFuzzTest is Base {
         vault.pause();
         vm.expectRevert(InstantVault.NotPendingAdmin.selector);
         vault.acceptAdmin();
+        vm.expectRevert(InstantVault.NotAllocator.selector);
+        vault.openPool(OTHER_EVENT, 0);
+        vm.expectRevert(InstantVault.NotAllocator.selector);
+        vault.fundPool(EVENT, 0);
+        vm.expectRevert(InstantVault.NotAllocator.selector);
+        vault.sweepPool(EVENT, 0);
+        vm.expectRevert(InstantVault.NotAllocator.selector);
+        vault.closePool(EVENT);
         vm.stopPrank();
         if (who != alice) {
             vm.prank(who);

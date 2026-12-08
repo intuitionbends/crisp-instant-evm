@@ -6,8 +6,20 @@ with the defaults under "Left to you", and tested; not deployed. It follows
 is deployed, so the way new games are added has to be designed in before the second testnet
 vault and before mainnet.
 
-> **Names.** Since 5 December 2026 the vault is `InstantVault` v3 and module 1 is `UpDownModule` (was `LineModule`).
-> This design uses v3's names; the map is in [AUDIT.md](AUDIT.md#v3-names-only).
+> **Names.** Since 5 December 2026 the vault is `InstantVault` and module 1 is `UpDownModule` (was `LineModule`).
+> This design uses those names; the map is in [AUDIT.md](AUDIT.md#v3-names-only).
+>
+> **Pools per event (InstantVault v1, 8 December 2026).** Modules did not change. What changed around them:
+>
+> - The oracle signs each reading inside a wrapper that names its event:
+>   `EventReading(bytes32 eventId, Reading reading)`. The module-facing `Reading` (below) is unchanged, and the vault
+>   hands modules only that. The vault checks that every reading a trade names is of the trade's event **and** market
+>   (else `WrongMarket`) before it calls the module.
+> - The signed order and the trade record gain `eventId` (before `marketId`): the pool the trade draws on. The
+>   module's `open` and `decide` keep their signatures and never see it.
+> - Module 1 is reused as deployed for the launch vault (`0x7c13…5920` on mainnet, `0xDEE7…981c` on testnet; the same
+>   code hash): it holds no reference to any vault, so a v1 vault registers the same contract at deploy.
+> - The house in the table below is now one pool per event, plus a treasury that backs nothing; see the README.
 
 ## The idea
 
@@ -78,6 +90,9 @@ enum Outcome { NotYet, Won, Lost, Tied, Void }
 Reading(bytes32 marketId, uint64 seq, int64 clock, bytes32 line)
 ```
 
+(Since v1 the oracle signs it wrapped, `EventReading(bytes32 eventId, Reading reading)`, one signature per
+`(event, market, seq)`; the module still receives the bare `Reading`.)
+
 - `clock` widens to `int64`: seconds for Dota and F1, any rising counter for another game.
 - `line` replaces `line`. It is 32 bytes the module decodes. Module 1 reads one signed 64-bit
   lead from it. A football module could read two scores; a race-winner module a final flag and a
@@ -89,9 +104,11 @@ Reading(bytes32 marketId, uint64 seq, int64 clock, bytes32 line)
 ## The signed order
 
 ```
-Order(address wallet, uint32 module, bytes32 marketId, uint8 side, uint256 stake,
+Order(address wallet, uint32 module, bytes32 eventId, bytes32 marketId, uint8 side, uint256 stake,
            uint16 minPriceX100, uint16 maxFeeBps, bytes terms, uint256 nonce, uint64 deadline)
 ```
+
+(`eventId` since v1: the pool that backs the trade. It is the vault's, not the module's.)
 
 - `module` names the rule the player accepts. A trade is only ever decided by that module.
 - `terms` carries the module's own fields. For module 1 it is `(uint32 duration, uint64
@@ -108,7 +125,7 @@ Order(address wallet, uint32 module, bytes32 marketId, uint8 side, uint256 stake
 ## The trade record
 
 ```
-TradeRecord(address wallet, uint32 module, bytes32 marketId, uint8 side, uint64 stakeUnits,
+TradeRecord(address wallet, uint32 module, bytes32 eventId, bytes32 marketId, uint8 side, uint64 stakeUnits,
            uint16 priceX100, uint16 feeBps, uint32 epoch, bytes32 state)
 ```
 

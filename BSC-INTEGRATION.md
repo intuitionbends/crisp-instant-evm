@@ -7,10 +7,20 @@ the engine (then `crisp-updown`, now `crisp-instant`) at `df0416d` and the deplo
 [SETTLEMENT-CHAINS.md](SETTLEMENT-CHAINS.md). The contract is [src/InstantVault.sol](src/InstantVault.sol).
 The engine is `crisp-instant`.
 
-> **Names.** Since 5 December 2026 the contract is `InstantVault` v3, and this plan uses its names: a trade (was a
+> **Names.** Since 5 December 2026 the contract is `InstantVault`, and this plan uses its names: a trade (was a
 > call), an order (was an intent), a balance (was a float), a session key (was a device key). The engine's own names
 > (`usdt_calls`, `match_key`, the `usdt` rail) change in the engine's own rename. The map is in
 > [AUDIT.md](AUDIT.md#v3-names-only).
+>
+> **InstantVault v1: one pool per event (8 December 2026).** The vault no longer has one house for every match. Each
+> event (a race, a match) has its own pool, opened and funded from a treasury by a new allocator key, and a trade can
+> only draw on its own event's pool, so the per-event cap this plan kept in the engine is now also enforced on chain.
+> For the wiring below that means: every order names its event (`Order.eventId`); every reading the oracle signs
+> names its event (`EventReading`); the trade record carries it; "the house" for a trade is **its event's pool**, and
+> "`house.free`" is that pool's free money, read per event (`pools(eventId)`) rather than once (`house()`); a new
+> refusal, 24 `PoolClosed`, means the event has no open pool. The full set of changes for the engine, crisp-trading
+> and the console is in [INTEGRATION-V1.md](INTEGRATION-V1.md); where this plan says "house", read "the trade's event
+> pool" for v1.
 
 ## The mechanism
 
@@ -183,7 +193,7 @@ same quote, and the same settle reading. They do not see each other's money.
 | | Coins, the paper book | USDT, the real book |
 |---|---|---|
 | Balance | Postgres | The vault balance |
-| House | The in-memory match budget already in the engine | `house.free` minus reservations |
+| House | The in-memory match budget already in the engine | The event's pool: its free money (`pools(eventId).freeUnits`) minus reservations |
 | Open trades | One per user on this rail | One per user on this rail |
 | Settlement | The engine's write, as today | The operator's next flush |
 | Board | Coins won | USDT won |
@@ -267,9 +277,11 @@ engine took: today's loss so far (a day in profit counts as 0) plus every open s
 stake must fit the permission's limit. Profit does not add room, because a trade opened before
 midnight may settle after it.
 
-The vault has one house for every match. The engine also keeps a per-match USDT budget, the same
-shape as the coin match budget, so one match cannot take the whole real house. A trade has to fit
-both the per-match budget and `house.free`.
+The launch vault had one house for every match, so the engine kept a per-match USDT budget, the same
+shape as the coin match budget, so one match could not take the whole real house. A trade had to fit
+both the per-match budget and `house.free`. In v1 each match's budget becomes its pool: the allocator
+funds the pool to the budget, and a trade has to fit the pool's free money (less reservations). The
+engine's own budget check stays as a first, local refusal.
 
 The entry reading is fixed when the trade is accepted. The vault checks once that it is at most
 the signed entry lag (3 readings, also module 1's cap) after the reading the player signed. Time does
