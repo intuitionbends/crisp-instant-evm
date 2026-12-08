@@ -97,6 +97,29 @@ the first, local refusal. What the engine called "the house" for a trade becomes
 5. **Alerts** in the console's feed for every allocator move, and for any chain `PoolClosed` or `HouseShort` (the engine
    should have refused first).
 
+## The Solana rail (same spec, its own mechanics)
+
+The Solana vault (`crisp-instant-solana`) makes the same change to the same spec (refusal 24, the check order, the
+allocator, fees per pool, exit releasing later). Three things differ in how it runs, and they matter to this
+integration (the Solana session's notes of 9 December, in the shared spec):
+
+1. **A heartbeat, not batches, keeps the operator live.** Solana batches take the vault account read-only, so they no
+   longer refresh the operator's last activity; a small heartbeat account does. crisp-trading's Solana operator must
+   update it on its own schedule (about every minute), or players' `exit` opens after 6 hours of silence even while
+   trades flow. BSC is unchanged: every operator call still refreshes `lastOperatorAt`.
+2. **One event per Solana batch.** Each Solana fill, settle or void transaction names exactly one pool account, and
+   every item in it must be of that pool's event (a mismatch fails the transaction). The engine's Solana outbox rows
+   must therefore be grouped by event, and the Solana operator sends one transaction per event, in parallel, each paid
+   by its own fee-payer key with the operator signing read-only. It keeps a few fee-payer keys. BSC batches may still
+   mix events.
+3. **Pools are accounts.** A pool is the PDA `["pool", vault, event_id]` (u64, non-zero, the same `chain_events` row
+   number); `close_pool` deletes it and refunds its rent, and `open_pool` creates it again with the allocator (or a payer
+   it names) paying rent, so the Solana allocator needs SOL for rent. A batch whose pool account does not exist refuses
+   each fill with 24 `PoolClosed`, as on BSC.
+
+The Solana reading tag becomes `instant-vault/1/reading`, and devnet gets fresh vault instances (the vault account
+gains the allocator), on the same program id.
+
 ## Order of work
 
 1. Engine: event ids, outbox shape, per-event mirror, refusal 24 (behind the vault version setting, so the launch
