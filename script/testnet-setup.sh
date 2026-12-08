@@ -6,9 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 RPC=https://bsc-testnet-dataseed.bnbchain.org
-KEYSTORE="$HOME/.foundry/keystores/crisp-updown-testnet/deployer/551a7f1e-a4c8-4d12-a8c0-2f57158928d3"
+KEYSTORE="$HOME/.foundry/keystores/crisp-instant-bsc-testnet/deployer.json"
 ADMIN=0x599db79A2f192A14bfef857462025014305AB33c
-VAULT=0xAed0C5B61005039BF60b98c86A84B961822c6E92
+VAULT=0x4f3c63E863C1F8680E27cDcBfe7fA8B20Aef8539
 TUSDT=0x6e1A88AD2cD18f3dA0f79FF14D20D939f8b74570
 [ "$(cast chain-id --rpc-url "$RPC")" = "97" ] || { echo "not BSC testnet"; exit 1; }
 read -r -s -p "Deployer keystore password: " PASSWORD; echo

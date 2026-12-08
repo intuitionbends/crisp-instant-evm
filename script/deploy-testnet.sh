@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 RPC=https://bsc-testnet-dataseed.bnbchain.org
-KEYSTORE="$HOME/.foundry/keystores/crisp-updown-testnet/deployer/551a7f1e-a4c8-4d12-a8c0-2f57158928d3"
+KEYSTORE="$HOME/.foundry/keystores/crisp-instant-bsc-testnet/deployer.json"
 
 DEPLOYER=0x599db79A2f192A14bfef857462025014305AB33c
 export VAULT_ADMIN=$DEPLOYER

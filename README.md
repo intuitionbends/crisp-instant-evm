@@ -26,8 +26,17 @@ Foundry 1.0, solc 0.8.28 (`via_ir`, optimizer 10,000 runs), EVM `cancun`. `forge
 
 ## Deployments
 
-**BSC testnet (chain 97), v3**: not deployed yet. `./script/deploy-testnet.sh` deploys it on the same test USDT;
-its record will be `deployments/bsc-testnet-v3.json`.
+**BSC testnet (chain 97), v3**, deployed 2026-12-05 16:50 UTC from `84c7441`, on the same test USDT: the Instant
+Markets names (`InstantVault`, `UpDownModule`, EIP-712 domain `InstantVault` version `3`). Its house pool holds
+1,000 tUSDT and its fee ceiling is 1% (`script/testnet-setup.sh`). Record:
+[deployments/bsc-testnet-v3.json](deployments/bsc-testnet-v3.json).
+
+| Contract | Address |
+|---|---|
+| InstantVault (v3) | [`0x4f3c63E863C1F8680E27cDcBfe7fA8B20Aef8539`](https://testnet.bscscan.com/address/0x4f3c63E863C1F8680E27cDcBfe7fA8B20Aef8539) |
+| UpDownModule (module 1; caps 20 s, 3 readings) | [`0xDEE7738339020665231Fd8dC5Bab52aF0D21981c`](https://testnet.bscscan.com/address/0xDEE7738339020665231Fd8dC5Bab52aF0D21981c) |
+
+Roles as for v1 below. Source is not yet published on Sourcify.
 
 **BSC testnet (chain 97), v2**, deployed 2026-12-02 from `ea62082`, on the same test USDT. It uses the v2 names
 (`UpDownVault`, `LineModule`, EIP-712 version `2`), so v3 signers and decoders do not work against it. Record:

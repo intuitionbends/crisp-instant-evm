@@ -1,0 +1,50 @@
+{
+  "network": "BSC testnet",
+  "chainId": 97,
+  "version": "v3 (Instant Markets names: InstantVault, UpDownModule, EIP-712 domain InstantVault version 3)",
+  "deployedAt": "2026-12-05T16:50Z",
+  "sourceCommit": "84c7441",
+  "deployer": "0x599db79A2f192A14bfef857462025014305AB33c",
+  "contracts": {
+    "UpDownModule": {
+      "address": "0xDEE7738339020665231Fd8dC5Bab52aF0D21981c",
+      "creationTx": "0x3e407968b99a434e9561de840b7d5ad47b1389dcbcdf4cd2829db1ed913609dc",
+      "block": 146738015,
+      "caps": { "maxLateSeconds": 20, "maxEntryLagReadings": 3 },
+      "codehash": "0xf1c80d2a347f22fc4f64e058d0e754e17fec9e59b540432f39828f41f639cba9",
+      "sourcify": "not published"
+    },
+    "InstantVault": {
+      "address": "0x4f3c63E863C1F8680E27cDcBfe7fA8B20Aef8539",
+      "creationTx": "0xf3de60998ef5f11f4a6cec20082468a2d91b3b3265e0199240a485b89edf0044",
+      "block": 146738023,
+      "modules": { "1": "UpDownModule" },
+      "codehash": "0x5cf502c132e33a70f9180deb72361e18fc86d54b9ce0bf6af725866b031d8d1e",
+      "domainSeparator": "0xf6aa618cc8c7ddb6a110e4adfb5ff27cb8e00ede25ce876e89ab3bf47339297d",
+      "sourcify": "not published"
+    },
+    "TestUSDT": {
+      "address": "0x6e1A88AD2cD18f3dA0f79FF14D20D939f8b74570",
+      "note": "The same test USDT as the v1 and v2 deploys. Anyone may mint."
+    }
+  },
+  "roles": {
+    "admin": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "guardian": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "feeRecipient": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "operator": "0xD97d8C0451FCC2ef4078cdE3628fCd3Aa12220bF",
+    "oracle": "0x9596702B27dD4b8F126c21383e298363410e9487"
+  },
+  "settings": { "unit": "1e16 (one cent)", "feeLimitBps": 500, "feeBpsAtDeploy": 0, "maxPriceX100": 1000, "silenceSeconds": 21600, "dayOffsetSeconds": 28800, "keyChangeDelay": 86400, "moduleGasLimit": 200000 },
+  "setup": {
+    "by": "script/testnet-setup.sh, as the admin",
+    "houseFunded": "1000 tUSDT",
+    "feeCeilingBps": 100,
+    "txs": {
+      "mint": "0xcca7c552bf60cf9c1117f061ccf8b83249be6587b1660864ba8d9663ee830055",
+      "approve": "0x984c031de1b6454bae0f8877818374647f8bc447c7db286b146ca801adc6e79b",
+      "fundHouse": "0x5481c7f323cc02341c90e6da63519e4c69d93a7a25d2cd5f2c7d082b57ff3123",
+      "setFeeBps": "0x87616e6df2ab4bd84ed8c0fc93df5d35f441ec6e89faa337aadfe9eea5c6c8b9"
+    }
+  }
+}
