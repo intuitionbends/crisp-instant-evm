@@ -59,7 +59,7 @@ contract RuleParityTest is Base {
         for (uint256 i; i < c.length; ++i) {
             _checkEndToEnd(c[i]);
         }
-        assertEq(_houseLocked(), 0);
+        assertEq(_poolLocked(), 0);
     }
 
     function _checkPure(Case memory c) internal view {

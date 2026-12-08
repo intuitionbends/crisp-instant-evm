@@ -13,16 +13,19 @@ interface IERC1271 {
     function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4);
 }
 
-/// @title InstantVault
-/// @notice Custody and settlement for Crisp's Instant Markets on BSC. It holds three separate balances in one token
-///         (BSC USDT): each player's balance, the house pool (free and locked), and accrued fees. The operator posts
-///         fills and settles in batches; every payout follows from readings signed by the oracle and orders signed
-///         by the players' session keys. The vault knows no market type: a rule module named in each order says
-///         whether it may open a trade and how the trade came out, and the vault does all the arithmetic. Modules
-///         are added behind the key-change delay and are never replaced. There is no upgrade path.
+/// @title InstantVault v1: one pool per event
+/// @notice Custody and settlement for Crisp's Instant Markets on BSC. It holds, in one token (BSC USDT), each player's
+///         balance, a treasury, one pool per event (a race, a match, a game) and accrued fees. Every trade draws on its
+///         own event's pool and on nothing else, so an event can lose at most what its pool holds; all of an event's
+///         markets share that pool. The allocator moves free money between the treasury and the pools. The operator
+///         posts fills and settles in batches; every payout follows from readings signed by the oracle, each naming
+///         its event, and orders signed by the players' session keys. The vault knows no market type: a rule module
+///         named in each order says whether it may open a trade and how the trade came out, and the vault does all the
+///         arithmetic. Modules are added behind the key-change delay and are never replaced. There is no upgrade path.
 /// @dev    Amounts in signed messages and in storage are token base units (wei), except where a name ends in
-///         `Units`: a trade's stake, fee, payout and liability are counted in whole `unit`s (one cent of 18-decimal
-///         USDT by default), which is where the engine's "rounded down to a whole coin" lands on-chain.
+///         `Units`: a trade's stake, fee, payout and liability, and a pool's books, are counted in whole `unit`s (one
+///         cent of 18-decimal USDT by default), which is where the engine's "rounded down to a whole coin" lands
+///         on-chain.
 contract InstantVault {
     // ------------------------------------------------------------------------------------------------------ types
 
@@ -39,12 +42,14 @@ contract InstantVault {
     }
 
     /// @notice An order, signed by a session key. `module` is the rule the player accepts; `side` and `terms` mean
-    ///         what that module says (module 1: 0 Up, 1 Down; terms its timing). `stake` is token base units and
-    ///         must be a whole number of `unit`s. `maxFeeBps` is the most the player agreed to be charged. The
-    ///         EIP-712 digest of the order is the trade's id, so the vault fills it once.
+    ///         what that module says (module 1: 0 Up, 1 Down; terms its timing). `eventId` names the event whose pool
+    ///         backs the trade. `stake` is token base units and must be a whole number of `unit`s. `maxFeeBps` is the
+    ///         most the player agreed to be charged. The EIP-712 digest of the order is the trade's id, so the vault
+    ///         fills it once.
     struct Order {
         address wallet;
         uint32 module;
+        bytes32 eventId;
         bytes32 marketId;
         uint8 side;
         uint256 stake;
@@ -55,7 +60,9 @@ contract InstantVault {
         uint64 deadline;
     }
 
+    /// @notice A reading as the oracle signs it: the module-facing `Reading` and the event it is a reading of.
     struct SignedReading {
+        bytes32 eventId;
         Reading reading;
         bytes signature;
     }
@@ -71,10 +78,12 @@ contract InstantVault {
     }
 
     /// @notice What the vault keeps of an open trade. Only its hash is stored; settle and void hand it back.
-    ///         `state` is what the trade's module returned when it opened, for it to decide the trade later.
+    ///         `eventId` is the pool the trade draws on. `state` is what the trade's module returned when it opened,
+    ///         for it to decide the trade later.
     struct TradeRecord {
         address wallet;
         uint32 module;
+        bytes32 eventId;
         bytes32 marketId;
         uint8 side;
         uint64 stakeUnits;
@@ -100,6 +109,12 @@ contract InstantVault {
         bytes32 reason;
     }
 
+    /// @notice One trade named to `releaseStale`.
+    struct TradeRef {
+        bytes32 id;
+        TradeRecord trade;
+    }
+
     /// @notice A rule module as registered: its address, the code hash it was added with, and whether it opens new
     ///         trades. A module is never replaced or removed.
     struct Module {
@@ -117,8 +132,9 @@ contract InstantVault {
 
     /// @notice Why one item of a batch was refused. In `openTrades` the item is rejected (`OrderRejected`) and the
     ///         rest of the batch opens. In `settleTrades` and `voidTrades` a trade that is already final or belongs to
-    ///         an exited epoch is skipped (`TradeSkipped`); any other refusal reverts the batch with the item's index.
-    ///         New values are only ever appended.
+    ///         an exited epoch is skipped (`TradeSkipped`; an exited one also has its lock returned to its pool); any
+    ///         other refusal reverts the batch with the item's index. New values are only ever appended: the engine
+    ///         maps them by number, and the Solana vault uses the same numbers.
     ///         `ModuleRefused` and `NotDecided` carry the module's own code beside them.
     enum Refusal {
         Expired,
@@ -131,19 +147,21 @@ contract InstantVault {
         FeeTooHigh,
         BalanceShort,
         DailyLossLimit,
-        HouseShort,
+        HouseShort, // the order's event pool cannot cover the trade's worst case
         UnknownModule,
         ModuleClosed,
         ModuleCodeChanged,
         BadReadingIndex,
-        WrongMarket,
+        WrongMarket, // a reading of another market, or of another event
         ModuleRefused,
         ModuleFailed,
         UnknownTrade,
         StaleTrade,
         AlreadyFinal,
         NotDecided,
-        BadVoidReason
+        BadVoidReason,
+        NoTradeSlot, // the Solana vault's own (no free trade slot); never used here, kept so the numbers match
+        PoolClosed // the order's event has no open pool
     }
 
     struct Config {
@@ -152,6 +170,7 @@ contract InstantVault {
         address operator;
         address oracle;
         address guardian;
+        address allocator;
         address feeRecipient;
         /// Smallest amount a trade is counted in (token base units). Stakes are whole units; fee and payout round
         /// to it. Suggested: 1e16, one cent of 18-decimal USDT.
@@ -167,18 +186,19 @@ contract InstantVault {
         uint32 dayOffsetSeconds;
         /// Highest price a trade may fill at, x100 (1000 = 10.00x).
         uint16 maxPriceX100;
-        /// Seconds between the admin proposing a new operator, oracle or guardian key, or a new module, and the
-        /// change being possible. Must be above 0. Recommended: 24 hours.
+        /// Seconds between the admin proposing a new operator, oracle, guardian or allocator key, or a new module,
+        /// and the change being possible. Must be above 0. Recommended: 24 hours.
         uint32 keyChangeDelay;
         /// Gas a module call may use. Suggested: 200,000. At least `MIN_MODULE_GAS`.
         uint32 moduleGasLimit;
     }
 
-    /// @notice The keys the admin can replace, each only after `keyChangeDelay`.
+    /// @notice The keys the admin can replace, each only after `keyChangeDelay`. New roles are only ever appended.
     enum Role {
         Operator,
         Oracle,
-        Guardian
+        Guardian,
+        Allocator
     }
 
     // -------------------------------------------------------------------------------------------- constants
@@ -199,14 +219,19 @@ contract InstantVault {
         "Permission(address wallet,address sessionKey,uint256 balanceCap,uint256 perTradeMax,uint256 dailyLossLimit,uint64 validUntil,uint64 nonce)"
     );
     bytes32 public constant ORDER_TYPEHASH = keccak256(
-        "Order(address wallet,uint32 module,bytes32 marketId,uint8 side,uint256 stake,uint16 minPriceX100,uint16 maxFeeBps,bytes terms,uint256 nonce,uint64 deadline)"
+        "Order(address wallet,uint32 module,bytes32 eventId,bytes32 marketId,uint8 side,uint256 stake,uint16 minPriceX100,uint16 maxFeeBps,bytes terms,uint256 nonce,uint64 deadline)"
     );
+    /// @notice The module-facing reading, as it sits inside what the oracle signs.
     bytes32 public constant READING_TYPEHASH =
         keccak256("Reading(bytes32 marketId,uint64 seq,int64 clock,bytes32 line)");
+    /// @notice What the oracle signs: a reading and the event it is a reading of.
+    bytes32 public constant EVENT_READING_TYPEHASH = keccak256(
+        "EventReading(bytes32 eventId,Reading reading)Reading(bytes32 marketId,uint64 seq,int64 clock,bytes32 line)"
+    );
     bytes32 internal constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 internal constant NAME_HASH = keccak256("InstantVault");
-    bytes32 internal constant VERSION_HASH = keccak256("3");
+    bytes32 internal constant VERSION_HASH = keccak256("1");
 
     // ------------------------------------------------------------------------------------------- immutables
 
@@ -236,16 +261,22 @@ contract InstantVault {
     struct Player {
         uint96 balance; // wei, free to stake or withdraw
         uint48 openStakeUnits; // whole stakes (fee included) of open trades
-        uint48 openLiabilityUnits; // house money locked against this player's open trades
-        uint32 epoch; // bumped by exit; trades from an older epoch are gone
+        uint48 openLiabilityUnits; // pool money locked against this player's open trades
+        uint32 epoch; // bumped by exit; trades from an older epoch are stale
         uint32 lastOpenAt;
         uint32 day; // the day `dayLossUnits` counts
         int64 dayLossUnits; // net: stakes lost less profit on wins, settled that day
     }
 
-    struct House {
-        uint128 free;
-        uint128 locked;
+    /// @notice One event's pool, in units. Its free money backs new trades of the event; its locked money is the worst
+    ///         case of the event's open trades; its fees wait to move to the fee balance. A pool that is not open holds
+    ///         nothing. One slot, so a batch writes each pool it touches once at the cold price.
+    struct Pool {
+        uint64 freeUnits;
+        uint64 lockedUnits; // includes trades handed back by an exit until they are released
+        uint64 feeUnits;
+        uint32 openTrades; // the same: stale trades count until released
+        bool open;
     }
 
     struct State {
@@ -264,19 +295,23 @@ contract InstantVault {
     address public operator;
     address public oracle;
     address public guardian;
+    address public allocator;
     mapping(Role role => PendingKey) public pendingKeys;
 
     address public admin;
     address public pendingAdmin;
     address public feeRecipient;
-    House public house;
+    /// @notice Free money that backs no event (wei): the admin funds and withdraws it, the allocator moves it to and
+    ///         from pools.
+    uint128 public treasury;
     State public state;
 
     mapping(address wallet => Player) public players;
     mapping(address wallet => mapping(address sessionKey => StoredPermission)) public permissions;
     mapping(address wallet => mapping(address sessionKey => uint64)) public permissionNonce;
-    /// @notice Trade id (order digest) => hash of its record while open, `DONE` once settled or voided.
+    /// @notice Trade id (order digest) => hash of its record while open (or stale), `DONE` once final.
     mapping(bytes32 id => bytes32) public trades;
+    mapping(bytes32 eventId => Pool) public pools;
     mapping(uint32 id => Module) public modules;
     mapping(uint32 id => PendingModule) public pendingModules;
 
@@ -287,19 +322,43 @@ contract InstantVault {
     event Deposited(address indexed wallet, uint256 amount, uint256 balance);
     event Withdrawn(address indexed wallet, address indexed by, uint256 amount);
     event Exited(address indexed wallet, uint256 amount, uint256 refundedStake, uint32 newEpoch);
-    event TradeOpened(bytes32 indexed id, address indexed wallet, address sessionKey, TradeRecord trade);
-    event TradeSettled(bytes32 indexed id, address indexed wallet, Outcome outcome, uint256 returned, uint256 fee);
+    event TradeOpened(
+        bytes32 indexed id, address indexed wallet, bytes32 indexed eventId, address sessionKey, TradeRecord trade
+    );
+    event TradeSettled(
+        bytes32 indexed id,
+        address indexed wallet,
+        bytes32 indexed eventId,
+        Outcome outcome,
+        uint256 returned,
+        uint256 fee
+    );
     /// @notice A trade returned whole: by the operator (`voidTrades`) or because its module proved it could not be
     ///         fairly decided (`settleTrades`).
-    event TradeVoided(bytes32 indexed id, address indexed wallet, bytes32 reason, uint256 returned);
+    event TradeVoided(
+        bytes32 indexed id, address indexed wallet, bytes32 indexed eventId, bytes32 reason, uint256 returned
+    );
     /// @notice An item of an `openTrades` batch that did not open. Nothing of it was taken; the engine returns the
     ///         stake as `chain_rejected`. `code` is the module's refusal code when `why` is `ModuleRefused`.
-    event OrderRejected(bytes32 indexed id, address indexed wallet, uint256 index, Refusal why, uint16 code);
-    /// @notice An item of a `settleTrades` or `voidTrades` batch that was already final (a retried batch) or belonged
-    ///         to an epoch its wallet has exited. Nothing changed.
+    event OrderRejected(
+        bytes32 indexed id, address indexed wallet, bytes32 indexed eventId, uint256 index, Refusal why, uint16 code
+    );
+    /// @notice An item of a `settleTrades`, `voidTrades` or `releaseStale` batch that was already final (a retried
+    ///         batch), or of a settle or void batch that its wallet's exit had handed back (`StaleTrade`, whose lock
+    ///         then goes back to its pool: `StaleReleased`). Nothing else changed.
     event TradeSkipped(bytes32 indexed id, uint256 index, Refusal why);
+    /// @notice A trade its player's exit handed back has had its lock (`released`, wei) returned to its event's pool.
+    event StaleReleased(bytes32 indexed id, address indexed wallet, bytes32 indexed eventId, uint256 released);
+    /// @notice Money into the treasury.
     event HouseFunded(address indexed from, uint256 amount);
+    /// @notice Money out of the treasury.
     event HouseWithdrawn(address indexed to, uint256 amount);
+    event PoolOpened(bytes32 indexed eventId, address indexed by, uint256 amount);
+    event PoolFunded(bytes32 indexed eventId, address indexed by, uint256 amount);
+    /// @notice `amount` of the pool's free money back to the treasury, and its `fees` to the fee balance.
+    event PoolSwept(bytes32 indexed eventId, address indexed by, uint256 amount, uint256 fees);
+    /// @notice The pool's free money (`amount`) back to the treasury and its `fees` to the fee balance; it is closed.
+    event PoolClosed(bytes32 indexed eventId, address indexed by, uint256 amount, uint256 fees);
     event FeeBpsSet(uint16 feeBps);
     event FeeRecipientSet(address indexed feeRecipient);
     event FeesWithdrawn(address indexed to, uint256 amount);
@@ -321,6 +380,7 @@ contract InstantVault {
     error NotOperator();
     error NotAdmin();
     error NotGuardian();
+    error NotAllocator();
     error NotPendingAdmin();
     error NotAllowed();
     error IsPaused();
@@ -333,12 +393,14 @@ contract InstantVault {
     error OverBalanceCap();
     error InsufficientBalance();
     error InsufficientHouse();
+    error InsufficientPool();
     error FeeAboveLimit();
     error OperatorActive();
     error NothingToExit();
     error BadReading(uint256 index);
     error SettleRefused(uint256 index, Refusal why, uint16 code);
     error VoidRefused(uint256 index, Refusal why);
+    error NotStale(uint256 index);
     error TransferFailed();
     error Overflow();
     error RolesMustDiffer();
@@ -352,6 +414,11 @@ contract InstantVault {
     error ModuleNotOpen();
     error ModuleNotClosed();
     error NotEnoughGas();
+    error BadEventId();
+    error PoolNotOpen();
+    error PoolAlreadyOpen();
+    error PoolBusy();
+    error NotWholeUnits();
 
     // ------------------------------------------------------------------------------------------- modifiers
 
@@ -366,6 +433,11 @@ contract InstantVault {
         _;
     }
 
+    modifier onlyAllocator() {
+        if (msg.sender != allocator) revert NotAllocator();
+        _;
+    }
+
     modifier whenNotPaused() {
         if (state.paused) revert IsPaused();
         _;
@@ -377,7 +449,7 @@ contract InstantVault {
     constructor(Config memory c, address[] memory initialModules) {
         if (
             c.token == address(0) || c.admin == address(0) || c.operator == address(0) || c.oracle == address(0)
-                || c.guardian == address(0) || c.feeRecipient == address(0)
+                || c.guardian == address(0) || c.allocator == address(0) || c.feeRecipient == address(0)
         ) revert ZeroAddress();
         if (c.token.code.length == 0) revert BadConfig();
         if (c.unit == 0 || c.feeLimitBps > BPS || c.silenceSeconds == 0 || c.dayOffsetSeconds >= 1 days) {
@@ -386,13 +458,14 @@ contract InstantVault {
         if (c.maxPriceX100 < MIN_PRICE_X100 || c.keyChangeDelay == 0 || c.moduleGasLimit < MIN_MODULE_GAS) {
             revert BadConfig();
         }
-        if (c.operator == c.oracle) revert RolesMustDiffer();
+        if (c.operator == c.oracle || c.allocator == c.operator || c.allocator == c.oracle) revert RolesMustDiffer();
 
         token = IERC20(c.token);
         admin = c.admin;
         operator = c.operator;
         oracle = c.oracle;
         guardian = c.guardian;
+        allocator = c.allocator;
         feeRecipient = c.feeRecipient;
         unit = c.unit;
         feeLimitBps = c.feeLimitBps;
@@ -454,79 +527,59 @@ contract InstantVault {
         _pull(wallet, amount);
     }
 
-    /// @notice Fills a batch of orders, each opening a trade. Every reading is checked against the oracle first (a
-    ///         bad one reverts the batch). Each order must be signed by a live session key of its wallet; an order
-    ///         that fails any check is rejected on its own (`OrderRejected`) and the rest open, so one player
-    ///         changing their own state (a withdrawal, a revoke) cannot stop everyone else's trades, and a retried
-    ///         batch does not reopen.
+    /// @notice Fills a batch of orders, each opening a trade on its event's pool. Every reading is checked against
+    ///         the oracle first (a bad one reverts the batch). Each order must be signed by a live session key of its
+    ///         wallet; an order that fails any check is rejected on its own (`OrderRejected`) and the rest open, so one
+    ///         player changing their own state (a withdrawal, a revoke) cannot stop everyone else's trades, and a
+    ///         retried batch does not reopen.
     function openTrades(Fill[] calldata fills, SignedReading[] calldata readings) external onlyOperator whenNotPaused {
         _verifyReadings(readings);
         uint256 day = _today();
         uint16 ceiling = state.feeBps;
-        House memory h = house;
-        uint256 freeUnits = h.free / unit;
-        uint256 lockUnits;
         for (uint256 i; i < fills.length; ++i) {
-            (bytes32 id, Refusal why, uint16 code, bool ok, uint256 liab) =
-                _open(fills[i], readings, day, ceiling, freeUnits - lockUnits);
-            if (ok) {
-                lockUnits += liab;
-            } else {
-                emit OrderRejected(id, fills[i].order.wallet, i, why, code);
+            (bytes32 id, Refusal why, uint16 code, bool ok) = _open(fills[i], readings, day, ceiling);
+            if (!ok) {
+                Order calldata ord = fills[i].order;
+                emit OrderRejected(id, ord.wallet, ord.eventId, i, why, code);
             }
-        }
-        if (lockUnits != 0) {
-            uint256 lockWei = lockUnits * unit;
-            house = House({free: uint128(h.free - lockWei), locked: _u128(h.locked + lockWei)});
         }
     }
 
     /// @notice Settles a batch of trades. Each trade's module decides it from the evidence readings the item names;
-    ///         the vault moves the money. A trade the module proves cannot be fairly decided is returned whole. A
-    ///         trade already final, or of an exited epoch, is skipped; anything else that does not decide reverts.
+    ///         the vault moves the money, in the trade's own pool. A trade the module proves cannot be fairly decided
+    ///         is returned whole. A trade already final, or of an exited epoch, is skipped (an exited one has its lock
+    ///         returned to its pool); anything else that does not decide reverts.
     function settleTrades(SettleItem[] calldata items, SignedReading[] calldata readings) external onlyOperator {
         _verifyReadings(readings);
         uint256 day = _today();
-        uint256 releaseUnits; // locked liability released
-        uint256 houseGainUnits; // to the free pool
-        uint256 feeUnits;
         for (uint256 i; i < items.length; ++i) {
-            (bool done, uint256 rel, uint256 gain, uint256 fee) = _settle(i, items[i], readings, day);
-            if (!done) continue;
-            releaseUnits += rel;
-            houseGainUnits += gain;
-            feeUnits += fee;
+            _settle(i, items[i], readings, day);
         }
-        House memory h = house;
-        house = House({free: _u128(h.free + houseGainUnits * unit), locked: uint128(h.locked - releaseUnits * unit)});
-        state.fees = _u128(state.fees + feeUnits * unit);
     }
 
-    /// @notice Voids a batch of trades: each stake is returned whole, fee included, and the house's lock released.
+    /// @notice Voids a batch of trades: each stake is returned whole, fee included, and its pool's lock released.
     function voidTrades(VoidItem[] calldata items) external onlyOperator {
-        uint256 releaseUnits;
         for (uint256 i; i < items.length; ++i) {
             VoidItem calldata v = items[i];
             if (v.reason == bytes32(0)) revert VoidRefused(i, Refusal.BadVoidReason);
-            (bool live, bool skip, Refusal why) = _checkLive(v.id, v.trade);
+            TradeRecord calldata c = v.trade;
+            (bool live, bool skip, Refusal why) = _checkLive(v.id, c);
             if (skip) {
+                if (why == Refusal.StaleTrade) _releaseStale(v.id, c);
                 emit TradeSkipped(v.id, i, why);
                 continue;
             }
             if (!live) revert VoidRefused(i, why);
-            (,, uint256 liab) = _amounts(v.trade.stakeUnits, v.trade.feeBps, v.trade.priceX100);
-            Player storage a = players[v.trade.wallet];
-            a.openStakeUnits = uint48(uint256(a.openStakeUnits) - v.trade.stakeUnits);
+            (,, uint256 liab) = _amounts(c.stakeUnits, c.feeBps, c.priceX100);
+            _endInPool(c.eventId, liab, liab, 0);
+            Player storage a = players[c.wallet];
+            a.openStakeUnits = uint48(uint256(a.openStakeUnits) - c.stakeUnits);
             a.openLiabilityUnits = uint48(uint256(a.openLiabilityUnits) - liab);
-            uint256 back = uint256(v.trade.stakeUnits) * unit;
+            uint256 back = uint256(c.stakeUnits) * unit;
             a.balance = _u96(uint256(a.balance) + back);
             trades[v.id] = DONE;
-            releaseUnits += liab;
-            emit TradeVoided(v.id, v.trade.wallet, v.reason, back);
+            emit TradeVoided(v.id, c.wallet, c.eventId, v.reason, back);
         }
-        House memory h = house;
-        uint256 rel = releaseUnits * unit;
-        house = House({free: _u128(h.free + rel), locked: uint128(h.locked - rel)});
     }
 
     // ======================================================================================== operator or user
@@ -550,8 +603,10 @@ contract InstantVault {
     // ================================================================================================= user
 
     /// @notice The player's way out. Opens once the operator has been silent for `silenceSeconds`, or once the
-    ///         caller's newest open trade has waited that long. Every open trade is cancelled (stake returned,
-    ///         fee included; the house's lock released) and the whole balance goes to the caller.
+    ///         caller's newest open trade has waited that long. Every open trade is handed back (its stake returned,
+    ///         fee included) and the whole balance goes to the caller. Each handed-back trade keeps its lock in its
+    ///         event's pool until it is released (`releaseStale`, or a settle or void that names it), so the exit
+    ///         itself costs the same whatever the caller holds open.
     function exit() external {
         Player storage a = players[msg.sender];
         bool operatorSilent = block.timestamp >= uint256(state.lastOperatorAt) + silenceSeconds;
@@ -559,7 +614,6 @@ contract InstantVault {
         if (!operatorSilent && !tradeStuck) revert OperatorActive();
 
         uint256 refund = uint256(a.openStakeUnits) * unit;
-        uint256 release = uint256(a.openLiabilityUnits) * unit;
         uint256 amount = uint256(a.balance) + refund;
         if (amount == 0) revert NothingToExit();
 
@@ -567,10 +621,6 @@ contract InstantVault {
         a.openStakeUnits = 0;
         a.openLiabilityUnits = 0;
         a.epoch += 1;
-        if (release != 0) {
-            House memory h = house;
-            house = House({free: _u128(h.free + release), locked: uint128(h.locked - release)});
-        }
         emit Exited(msg.sender, amount, refund, a.epoch);
         _send(msg.sender, amount);
     }
@@ -581,19 +631,104 @@ contract InstantVault {
         emit Revoked(msg.sender, sessionKey);
     }
 
+    // ============================================================================================= anyone
+
+    /// @notice Returns to each trade's own pool the lock of trades their players' exits handed back. Anyone may call
+    ///         it, also while paused: it only moves a pool's money from locked to free, exactly as the trade's own
+    ///         settle or void would have. An already-final trade is skipped; a live trade, or a record that does not
+    ///         match, reverts.
+    function releaseStale(TradeRef[] calldata items) external {
+        for (uint256 i; i < items.length; ++i) {
+            TradeRef calldata t = items[i];
+            (, bool skip, Refusal why) = _checkLive(t.id, t.trade);
+            if (!skip) revert NotStale(i);
+            if (why == Refusal.StaleTrade) _releaseStale(t.id, t.trade);
+            else emit TradeSkipped(t.id, i, why);
+        }
+    }
+
+    /// @notice Pays the whole fee balance to `feeRecipient`. Takes no destination; works while paused.
+    function withdrawFees() external {
+        uint256 amount = state.fees;
+        if (amount == 0) return;
+        state.fees = 0;
+        address to = feeRecipient;
+        emit FeesWithdrawn(to, amount);
+        _send(to, amount);
+    }
+
+    // ============================================================================================ allocator
+
+    /// @notice Opens the pool of `eventId`, funded with `amount` from the treasury (wei, whole units, may be 0). The
+    ///         event's trades can then lose at most what its pool holds. A closed pool may be opened again. Works
+    ///         while paused, as does every pool move.
+    function openPool(bytes32 eventId, uint256 amount) external onlyAllocator {
+        if (eventId == bytes32(0)) revert BadEventId();
+        if (pools[eventId].open) revert PoolAlreadyOpen();
+        pools[eventId] = Pool({freeUnits: _fromTreasury(amount), lockedUnits: 0, feeUnits: 0, openTrades: 0, open: true});
+        emit PoolOpened(eventId, msg.sender, amount);
+    }
+
+    /// @notice Tops up an open pool with `amount` from the treasury (wei, whole units).
+    function fundPool(bytes32 eventId, uint256 amount) external onlyAllocator {
+        Pool storage pool = pools[eventId];
+        if (!pool.open) revert PoolNotOpen();
+        pool.freeUnits = _u64(uint256(pool.freeUnits) + _fromTreasury(amount));
+        emit PoolFunded(eventId, msg.sender, amount);
+    }
+
+    /// @notice Moves `amount` of an open pool's free money back to the treasury (wei, whole units;
+    ///         `type(uint256).max` moves all of it, 0 none), and all its accrued fees to the fee balance. Locked money
+    ///         never moves.
+    function sweepPool(bytes32 eventId, uint256 amount) external onlyAllocator {
+        Pool memory pool = pools[eventId];
+        if (!pool.open) revert PoolNotOpen();
+        uint256 units;
+        if (amount == type(uint256).max) {
+            units = pool.freeUnits;
+            amount = units * unit;
+        } else {
+            if (amount % unit != 0) revert NotWholeUnits();
+            units = amount / unit;
+            if (units > pool.freeUnits) revert InsufficientPool();
+        }
+        uint256 fees = uint256(pool.feeUnits) * unit;
+        pool.freeUnits -= uint64(units);
+        pool.feeUnits = 0;
+        pools[eventId] = pool;
+        treasury = _u128(uint256(treasury) + amount);
+        if (fees != 0) state.fees = _u128(uint256(state.fees) + fees);
+        emit PoolSwept(eventId, msg.sender, amount, fees);
+    }
+
+    /// @notice Closes an open pool that has no open trade (handed-back ones included) and nothing locked: its free
+    ///         money goes back to the treasury and its fees to the fee balance.
+    function closePool(bytes32 eventId) external onlyAllocator {
+        Pool memory pool = pools[eventId];
+        if (!pool.open) revert PoolNotOpen();
+        if (pool.openTrades != 0 || pool.lockedUnits != 0) revert PoolBusy();
+        uint256 amount = uint256(pool.freeUnits) * unit;
+        uint256 fees = uint256(pool.feeUnits) * unit;
+        delete pools[eventId];
+        treasury = _u128(uint256(treasury) + amount);
+        if (fees != 0) state.fees = _u128(uint256(state.fees) + fees);
+        emit PoolClosed(eventId, msg.sender, amount, fees);
+    }
+
     // ================================================================================================ admin
 
+    /// @notice Pulls `amount` from the admin into the treasury.
     function fundHouse(uint256 amount) external onlyAdmin {
-        house.free = _u128(uint256(house.free) + amount);
+        treasury = _u128(uint256(treasury) + amount);
         emit HouseFunded(msg.sender, amount);
         _pull(msg.sender, amount);
     }
 
-    /// @notice Withdraws unlocked house money only.
+    /// @notice Withdraws treasury money only: never a pool's, a player's or the fees.
     function withdrawHouse(address to, uint256 amount) external onlyAdmin {
         if (to == address(0)) revert ZeroAddress();
-        if (amount > house.free) revert InsufficientHouse();
-        house.free = uint128(uint256(house.free) - amount);
+        if (amount > treasury) revert InsufficientHouse();
+        treasury = uint128(uint256(treasury) - amount);
         emit HouseWithdrawn(to, amount);
         _send(to, amount);
     }
@@ -630,23 +765,11 @@ contract InstantVault {
         emit Unpaused(msg.sender);
     }
 
-    // ============================================================================================= anyone
-
-    /// @notice Pays the whole fee balance to `feeRecipient`. Takes no destination; works while paused.
-    function withdrawFees() external {
-        uint256 amount = state.fees;
-        if (amount == 0) return;
-        state.fees = 0;
-        address to = feeRecipient;
-        emit FeesWithdrawn(to, amount);
-        _send(to, amount);
-    }
-
     // ======================================================================================== key rotation
 
     /// @notice Proposes a new key for one role. It can take effect `keyChangeDelay` seconds from now, so anyone
     ///         watching the vault sees it coming. A new proposal for the same role replaces the old one and
-    ///         restarts the delay. The operator and the oracle must always be different keys.
+    ///         restarts the delay. The operator, the oracle and the allocator must always be three different keys.
     function proposeKey(Role role, address key) external onlyAdmin {
         if (key == address(0)) revert ZeroAddress();
         _checkRolesDiffer(role, key);
@@ -674,20 +797,25 @@ contract InstantVault {
         address previous = _keyOf(role);
         if (role == Role.Operator) operator = p.key;
         else if (role == Role.Oracle) oracle = p.key;
-        else guardian = p.key;
+        else if (role == Role.Guardian) guardian = p.key;
+        else allocator = p.key;
         emit KeyChanged(role, previous, p.key);
     }
 
     function _keyOf(Role role) internal view returns (address) {
         if (role == Role.Operator) return operator;
         if (role == Role.Oracle) return oracle;
-        return guardian;
+        if (role == Role.Guardian) return guardian;
+        return allocator;
     }
 
+    /// @dev The operator, the oracle and the allocator are always three different keys; the guardian may be any.
     function _checkRolesDiffer(Role role, address key) internal view {
-        if ((role == Role.Operator && key == oracle) || (role == Role.Oracle && key == operator)) {
-            revert RolesMustDiffer();
-        }
+        if (role == Role.Guardian) return;
+        if (
+            (role != Role.Operator && key == operator) || (role != Role.Oracle && key == oracle)
+                || (role != Role.Allocator && key == allocator)
+        ) revert RolesMustDiffer();
     }
 
     // ============================================================================================== modules
@@ -744,7 +872,8 @@ contract InstantVault {
 
     // ============================================================================================= guardian
 
-    /// @notice Stops new deposits and new fills. Settling, voids, withdrawals, exits and fee sweeps keep working.
+    /// @notice Stops new deposits and new fills. Settling, voids, withdrawals, exits, releases, pool moves and fee
+    ///         sweeps keep working.
     function pause() external {
         if (msg.sender != guardian) revert NotGuardian();
         state.paused = true;
@@ -777,7 +906,7 @@ contract InstantVault {
         return feeRoundsUp ? (n + BPS - 1) / BPS : n / BPS;
     }
 
-    /// @notice A trade's fee, its winning payout (on the stake less the fee) and the house liability it locks.
+    /// @notice A trade's fee, its winning payout (on the stake less the fee) and the liability its pool locks.
     function _amounts(uint256 stakeUnits, uint16 bps, uint16 priceX100)
         internal
         view
@@ -804,8 +933,9 @@ contract InstantVault {
         return _orderDigest(ord);
     }
 
-    function hashReading(Reading calldata r) external view returns (bytes32) {
-        return _hashTypedData(keccak256(abi.encode(READING_TYPEHASH, r)));
+    /// @notice The digest the oracle signs for a reading of `eventId`.
+    function hashReading(bytes32 eventId, Reading calldata r) external view returns (bytes32) {
+        return _readingDigest(eventId, r);
     }
 
     function hashTrade(TradeRecord calldata c) external pure returns (bytes32) {
@@ -824,46 +954,44 @@ contract InstantVault {
 
     /// @dev Checks one order and fills it, or returns why not without changing anything. The module is asked last,
     ///      once everything the vault itself checks has passed.
-    function _open(
-        Fill calldata f,
-        SignedReading[] calldata readings,
-        uint256 day,
-        uint16 ceiling,
-        uint256 houseFreeUnits
-    ) internal returns (bytes32 id, Refusal why, uint16 code, bool ok, uint256 liabUnits) {
+    function _open(Fill calldata f, SignedReading[] calldata readings, uint256 day, uint16 ceiling)
+        internal
+        returns (bytes32 id, Refusal why, uint16 code, bool ok)
+    {
         Order calldata ord = f.order;
         id = _orderDigest(ord);
-        if (ord.deadline < block.timestamp) return (id, Refusal.Expired, 0, false, 0);
-        if (ord.stake == 0 || ord.stake % unit != 0) return (id, Refusal.BadStake, 0, false, 0);
-        if (trades[id] != bytes32(0)) return (id, Refusal.Duplicate, 0, false, 0);
+        if (ord.deadline < block.timestamp) return (id, Refusal.Expired, 0, false);
+        if (ord.stake == 0 || ord.stake % unit != 0) return (id, Refusal.BadStake, 0, false);
+        if (trades[id] != bytes32(0)) return (id, Refusal.Duplicate, 0, false);
 
         address key = _recover(id, f.signature);
         StoredPermission memory p = permissions[ord.wallet][key];
-        if (key == address(0) || p.validUntil < block.timestamp) return (id, Refusal.NoPermission, 0, false, 0);
+        if (key == address(0) || p.validUntil < block.timestamp) return (id, Refusal.NoPermission, 0, false);
 
         uint256 stakeUnits = ord.stake / unit;
-        if (stakeUnits > p.perTradeMaxUnits) return (id, Refusal.OverPerTradeMax, 0, false, 0);
-        if (f.priceX100 < ord.minPriceX100) return (id, Refusal.PriceBelowMin, 0, false, 0);
+        if (stakeUnits > p.perTradeMaxUnits) return (id, Refusal.OverPerTradeMax, 0, false);
+        if (f.priceX100 < ord.minPriceX100) return (id, Refusal.PriceBelowMin, 0, false);
         if (f.priceX100 < MIN_PRICE_X100 || f.priceX100 > maxPriceX100) {
-            return (id, Refusal.PriceOutOfRange, 0, false, 0);
+            return (id, Refusal.PriceOutOfRange, 0, false);
         }
-        uint256 fee;
-        (fee,, liabUnits) = _amounts(stakeUnits, f.feeBps, f.priceX100);
+        (uint256 fee,, uint256 liabUnits) = _amounts(stakeUnits, f.feeBps, f.priceX100);
         // The fee actually charged, after rounding, must sit within both limits, not just its rate.
         uint256 maxBps = ceiling < ord.maxFeeBps ? ceiling : ord.maxFeeBps;
-        if (f.feeBps > maxBps || fee * BPS > stakeUnits * maxBps) return (id, Refusal.FeeTooHigh, 0, false, 0);
+        if (f.feeBps > maxBps || fee * BPS > stakeUnits * maxBps) return (id, Refusal.FeeTooHigh, 0, false);
 
         Player storage a = players[ord.wallet];
-        if (a.balance < ord.stake) return (id, Refusal.BalanceShort, 0, false, 0);
+        if (a.balance < ord.stake) return (id, Refusal.BalanceShort, 0, false);
         // Today's profit does not buy room past the limit: open stakes may outlive midnight, and tomorrow starts at 0.
         int256 lossSoFar = a.day == day && a.dayLossUnits > 0 ? int256(a.dayLossUnits) : int256(0);
         if (lossSoFar + int256(uint256(a.openStakeUnits) + stakeUnits) > int256(uint256(p.dailyLossUnits))) {
-            return (id, Refusal.DailyLossLimit, 0, false, 0);
+            return (id, Refusal.DailyLossLimit, 0, false);
         }
-        if (liabUnits > houseFreeUnits) return (id, Refusal.HouseShort, 0, false, 0);
+        Pool memory pool = pools[ord.eventId];
+        if (!pool.open) return (id, Refusal.PoolClosed, 0, false);
+        if (liabUnits > pool.freeUnits) return (id, Refusal.HouseShort, 0, false);
 
         (bool allowed, Refusal mwhy, uint16 mcode, bytes32 st) = _moduleOpen(ord, f.entry, readings);
-        if (!allowed) return (id, mwhy, mcode, false, 0);
+        if (!allowed) return (id, mwhy, mcode, false);
 
         ok = true;
         a.balance = uint96(uint256(a.balance) - ord.stake);
@@ -871,9 +999,15 @@ contract InstantVault {
         a.openLiabilityUnits = _u48(uint256(a.openLiabilityUnits) + liabUnits);
         a.lastOpenAt = uint32(block.timestamp);
 
+        pool.freeUnits -= uint64(liabUnits);
+        pool.lockedUnits = _u64(uint256(pool.lockedUnits) + liabUnits);
+        pool.openTrades += 1;
+        pools[ord.eventId] = pool;
+
         TradeRecord memory rec = TradeRecord({
             wallet: ord.wallet,
             module: ord.module,
+            eventId: ord.eventId,
             marketId: ord.marketId,
             side: ord.side,
             stakeUnits: uint64(stakeUnits),
@@ -883,7 +1017,7 @@ contract InstantVault {
             state: st
         });
         trades[id] = keccak256(abi.encode(rec));
-        emit TradeOpened(id, ord.wallet, key, rec);
+        emit TradeOpened(id, ord.wallet, ord.eventId, key, rec);
     }
 
     /// @dev Asks the order's module whether the trade may open: the state to keep if it may, else why not.
@@ -896,7 +1030,7 @@ contract InstantVault {
         if (m.impl == address(0)) return (false, Refusal.UnknownModule, 0, 0);
         if (!m.open) return (false, Refusal.ModuleClosed, 0, 0);
         if (m.impl.codehash != m.codehash) return (false, Refusal.ModuleCodeChanged, 0, 0);
-        (bool found, Refusal bad, Reading[] memory got) = _gather(entry, readings, ord.marketId);
+        (bool found, Refusal bad, Reading[] memory got) = _gather(entry, readings, ord.eventId, ord.marketId);
         if (!found) return (false, bad, 0, 0);
         (bool ok, bytes32 w0, bytes32 w1,) =
             _callModule(m.impl, abi.encodeCall(IRuleModule.open, (ord.marketId, ord.side, ord.terms, got)), 2);
@@ -905,34 +1039,33 @@ contract InstantVault {
         return (true, Refusal.Expired, 0, w0);
     }
 
-    function _settle(uint256 i, SettleItem calldata s, SignedReading[] calldata readings, uint256 day)
-        internal
-        returns (bool done, uint256 releaseUnits, uint256 houseGainUnits, uint256 feeUnits)
-    {
+    function _settle(uint256 i, SettleItem calldata s, SignedReading[] calldata readings, uint256 day) internal {
         TradeRecord calldata c = s.trade;
         (bool live, bool skip, Refusal why) = _checkLive(s.id, c);
         if (skip) {
+            if (why == Refusal.StaleTrade) _releaseStale(s.id, c);
             emit TradeSkipped(s.id, i, why);
-            return (false, 0, 0, 0);
+            return;
         }
         if (!live) revert SettleRefused(i, why, 0);
-        done = true;
 
         (Outcome o, bytes32 reason) = _moduleDecide(i, c, s.evidence, readings);
         (uint256 fee, uint256 pay, uint256 liab) = _amounts(c.stakeUnits, c.feeBps, c.priceX100);
         uint256 back;
+        uint256 gain; // to the pool's free money
+        uint256 feeUnits;
         if (o == Outcome.Won) {
             back = pay;
             feeUnits = fee;
         } else if (o == Outcome.Lost) {
-            houseGainUnits = liab + (c.stakeUnits - fee);
+            gain = liab + (c.stakeUnits - fee);
             feeUnits = fee;
         } else {
             // Tied, or a void the module proved: the whole stake comes back, fee included.
             back = c.stakeUnits;
-            houseGainUnits = liab;
+            gain = liab;
         }
-        releaseUnits = liab;
+        _endInPool(c.eventId, liab, gain, feeUnits);
 
         Player storage a = players[c.wallet];
         a.openStakeUnits = uint48(uint256(a.openStakeUnits) - c.stakeUnits);
@@ -946,8 +1079,28 @@ contract InstantVault {
             a.dayLossUnits += loss;
         }
         trades[s.id] = DONE;
-        if (o == Outcome.Void) emit TradeVoided(s.id, c.wallet, reason, back * unit);
-        else emit TradeSettled(s.id, c.wallet, o, back * unit, feeUnits * unit);
+        if (o == Outcome.Void) emit TradeVoided(s.id, c.wallet, c.eventId, reason, back * unit);
+        else emit TradeSettled(s.id, c.wallet, c.eventId, o, back * unit, feeUnits * unit);
+    }
+
+    /// @dev A trade of `eventId` has ended: its lock comes off the pool's locked money, `gain` (the lock back, plus a
+    ///      lost stake less its fee) goes to its free money, `fee` to its fees, and the trade no longer counts as open.
+    ///      Everything in units. The pool is open: it cannot close while it has an open trade.
+    function _endInPool(bytes32 eventId, uint256 liab, uint256 gain, uint256 fee) internal {
+        Pool memory pool = pools[eventId];
+        pool.lockedUnits -= uint64(liab);
+        pool.freeUnits = _u64(uint256(pool.freeUnits) + gain);
+        if (fee != 0) pool.feeUnits = _u64(uint256(pool.feeUnits) + fee);
+        pool.openTrades -= 1;
+        pools[eventId] = pool;
+    }
+
+    /// @dev Returns a handed-back trade's lock to its event's pool and makes it final. Its stake went back at the exit.
+    function _releaseStale(bytes32 id, TradeRecord calldata c) internal {
+        (,, uint256 liab) = _amounts(c.stakeUnits, c.feeBps, c.priceX100);
+        _endInPool(c.eventId, liab, liab, 0);
+        trades[id] = DONE;
+        emit StaleReleased(id, c.wallet, c.eventId, liab * unit);
     }
 
     /// @dev Asks the trade's module how it came out, or reverts the batch: evidence that does not decide the trade
@@ -961,7 +1114,7 @@ contract InstantVault {
         Module memory m = modules[c.module];
         if (m.impl == address(0)) revert SettleRefused(i, Refusal.UnknownModule, 0);
         if (m.impl.codehash != m.codehash) revert SettleRefused(i, Refusal.ModuleCodeChanged, 0);
-        (bool found, Refusal bad, Reading[] memory got) = _gather(evidence, readings, c.marketId);
+        (bool found, Refusal bad, Reading[] memory got) = _gather(evidence, readings, c.eventId, c.marketId);
         if (!found) revert SettleRefused(i, bad, 0);
         (bool ok, bytes32 w0, bytes32 w1, bytes32 w2) =
             _callModule(m.impl, abi.encodeCall(IRuleModule.decide, (c.marketId, c.side, c.state, got)), 3);
@@ -976,8 +1129,9 @@ contract InstantVault {
         if (o == Outcome.Void && reason == bytes32(0)) revert SettleRefused(i, Refusal.ModuleFailed, 0);
     }
 
-    /// @dev The readings a trade names, each checked to be in the batch and of the trade's market.
-    function _gather(uint256[] calldata idx, SignedReading[] calldata readings, bytes32 marketId)
+    /// @dev The readings a trade names, each checked to be in the batch and a reading of the trade's event and
+    ///      market.
+    function _gather(uint256[] calldata idx, SignedReading[] calldata readings, bytes32 eventId, bytes32 marketId)
         internal
         pure
         returns (bool found, Refusal bad, Reading[] memory got)
@@ -986,9 +1140,9 @@ contract InstantVault {
         got = new Reading[](idx.length);
         for (uint256 k; k < idx.length; ++k) {
             if (idx[k] >= readings.length) return (false, Refusal.BadReadingIndex, got);
-            Reading calldata r = readings[idx[k]].reading;
-            if (r.marketId != marketId) return (false, Refusal.WrongMarket, got);
-            got[k] = r;
+            SignedReading calldata r = readings[idx[k]];
+            if (r.eventId != eventId || r.reading.marketId != marketId) return (false, Refusal.WrongMarket, got);
+            got[k] = r.reading;
         }
         return (true, Refusal.Expired, got);
     }
@@ -1019,6 +1173,7 @@ contract InstantVault {
                     ORDER_TYPEHASH,
                     ord.wallet,
                     ord.module,
+                    ord.eventId,
                     ord.marketId,
                     ord.side,
                     ord.stake,
@@ -1029,6 +1184,12 @@ contract InstantVault {
                     ord.deadline
                 )
             )
+        );
+    }
+
+    function _readingDigest(bytes32 eventId, Reading calldata r) internal view returns (bytes32) {
+        return _hashTypedData(
+            keccak256(abi.encode(EVENT_READING_TYPEHASH, eventId, keccak256(abi.encode(READING_TYPEHASH, r))))
         );
     }
 
@@ -1046,10 +1207,18 @@ contract InstantVault {
     function _verifyReadings(SignedReading[] calldata readings) internal view {
         address o = oracle;
         for (uint256 i; i < readings.length; ++i) {
-            bytes32 digest = _hashTypedData(keccak256(abi.encode(READING_TYPEHASH, readings[i].reading)));
+            bytes32 digest = _readingDigest(readings[i].eventId, readings[i].reading);
             address signer = _recover(digest, readings[i].signature);
             if (signer != o || signer == address(0)) revert BadReading(i);
         }
+    }
+
+    /// @dev Takes `amount` (wei, whole units) out of the treasury for a pool, in units.
+    function _fromTreasury(uint256 amount) internal returns (uint64) {
+        if (amount % unit != 0) revert NotWholeUnits();
+        if (amount > treasury) revert InsufficientHouse();
+        treasury = uint128(uint256(treasury) - amount);
+        return _u64(amount / unit);
     }
 
     function _today() internal view returns (uint256) {
@@ -1105,6 +1274,11 @@ contract InstantVault {
     function _u96(uint256 x) internal pure returns (uint96) {
         if (x > type(uint96).max) revert Overflow();
         return uint96(x);
+    }
+
+    function _u64(uint256 x) internal pure returns (uint64) {
+        if (x > type(uint64).max) revert Overflow();
+        return uint64(x);
     }
 
     function _u48(uint256 x) internal pure returns (uint48) {

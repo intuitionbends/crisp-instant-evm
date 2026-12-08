@@ -163,7 +163,7 @@ contract OperatorCompromiseTest is Base {
         items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
         (, uint256 opKey) = makeAddrAndKey("operator");
         InstantVault.SignedReading memory q = _reading(MARKET, seq + 1, 630, -9);
-        q.signature = _sign(opKey, vault.hashReading(q.reading));
+        q.signature = _sign(opKey, vault.hashReading(q.eventId, q.reading));
         InstantVault.SignedReading[] memory rs = _two(_reading(MARKET, seq, 629, 0), q);
         vm.prank(operator);
         vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 1));
@@ -389,23 +389,29 @@ contract AdminGuardianLimitsTest is Base {
         _deposit(alice, aliceSession, 100 * USDT);
     }
 
-    function test_adminCannotReachBalancesLockedMoneyOrWithdraw() public {
+    /// The admin reaches the treasury only: no pool's money (free or locked), no player's balance, no pool move.
+    function test_adminCannotReachBalancesPoolsOrWithdraw() public {
         _openOne(alice, aliceSessionKey, 0, 50 * USDT, 190, 0, 0);
-        uint256 free = _houseFree();
+        uint256 t = _treasury();
         vm.startPrank(admin);
         vm.expectRevert(InstantVault.InsufficientHouse.selector);
-        vault.withdrawHouse(admin, free + 1);
+        vault.withdrawHouse(admin, t + 1);
         vm.expectRevert(InstantVault.NotAllowed.selector);
         vault.withdraw(alice, 1);
+        vm.expectRevert(InstantVault.NotAllocator.selector);
+        vault.sweepPool(EVENT, 1 * USDT);
+        vm.expectRevert(InstantVault.NotAllocator.selector);
+        vault.closePool(EVENT);
         vm.stopPrank();
         assertEq(_balance(alice), 50 * USDT);
-        assertEq(_houseLocked(), 45 * USDT);
+        assertEq(_poolLocked(), 45 * USDT);
     }
 
     /// Informational finding: the admin can redirect fees already accrued, not only future ones.
     function test_adminCanRedirectAccruedFees() public {
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 50 * USDT, 190, 100, 0);
         _settleOne(c, -1);
+        _sweepFees(EVENT);
         address elsewhere = makeAddr("elsewhere");
         vm.prank(admin);
         vault.setFeeRecipient(elsewhere);
@@ -492,7 +498,7 @@ contract SignatureAttackTest is Base {
         other.openTrades(_one(o), _one(r));
         // With a reading signed for the other vault, the order itself still does not verify there.
         Reading memory rr = r.reading;
-        r.signature = _sign(oracleKey, other.hashReading(rr));
+        r.signature = _sign(oracleKey, other.hashReading(r.eventId, rr));
         vm.recordLogs();
         vm.prank(operator);
         other.openTrades(_one(o), _one(r));
@@ -517,11 +523,11 @@ contract SignatureAttackTest is Base {
         InstantVault.Order memory it = _order(alice, 0, 1 * USDT, 30);
         Reading memory fake = Reading({marketId: MARKET, seq: 1, clock: 1, line: _line(1)});
         InstantVault.Fill memory o = _fill(it, aliceSessionKey, 190, 0, 0);
-        o.signature = _sign(aliceSessionKey, vault.hashReading(fake));
+        o.signature = _sign(aliceSessionKey, vault.hashReading(EVENT, fake));
         _openExpectRejected(_one(o), _one(_reading(MARKET, seq, 600, 0)), 0, InstantVault.Refusal.NoPermission);
         // A session key's signature is not an oracle reading.
         InstantVault.SignedReading memory r = _reading(MARKET, seq, 600, 0);
-        r.signature = _sign(aliceSessionKey, vault.hashReading(r.reading));
+        r.signature = _sign(aliceSessionKey, vault.hashReading(r.eventId, r.reading));
         InstantVault.Fill memory good = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
         vm.prank(operator);
         vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 0));
@@ -879,13 +885,13 @@ contract ConservationFuzzTest is Base {
         stakeCents = bound(stakeCents, 1, 10_000);
         price = uint16(bound(price, 101, 500));
         feeBps = uint16(bound(feeBps, 0, 500));
-        uint256 total0 = _balance(alice) + _openStake(alice) + _houseFree() + _houseLocked() + _fees();
+        uint256 total0 = _balance(alice) + _openStake(alice) + _poolFree() + _poolLocked() + _fees() + _treasury();
 
         Opened memory c = _openOne(alice, aliceSessionKey, up ? 0 : 1, stakeCents * CENT, price, feeBps, entryLine);
         uint256 fee = stakeCents * feeBps / 10_000;
         uint256 net = stakeCents - fee;
         uint256 pay = net * price / 100;
-        assertEq(_houseLocked(), (pay - net) * CENT, "locked = liability");
+        assertEq(_poolLocked(), (pay - net) * CENT, "locked = liability");
 
         uint256 balanceBefore = _balance(alice);
         _settleOne(c, settleLine);
@@ -893,8 +899,10 @@ contract ConservationFuzzTest is Base {
         uint256 want = o == Outcome.Won ? pay : (o == Outcome.Tied ? stakeCents : 0);
         assertEq(_balance(alice) - balanceBefore, want * CENT, "user got the rule's amount");
         assertEq(_fees(), o == Outcome.Tied ? 0 : fee * CENT, "fee only on decided trades");
-        assertEq(_houseLocked(), 0);
-        assertEq(_balance(alice) + _openStake(alice) + _houseFree() + _houseLocked() + _fees(), total0, "conserved");
+        assertEq(_poolLocked(), 0);
+        assertEq(
+            _balance(alice) + _openStake(alice) + _poolFree() + _poolLocked() + _fees() + _treasury(), total0, "conserved"
+        );
         assertEq(usdt.balanceOf(address(vault)), total0, "backed");
     }
 }
@@ -906,7 +914,7 @@ contract LifecycleTest is Base {
         uint256 aliceStart = usdt.balanceOf(alice);
         uint256 bobStart = usdt.balanceOf(bob);
         uint256 adminStart = usdt.balanceOf(admin);
-        uint256 houseStart = _houseFree();
+        uint256 houseStart = _treasury() + _poolFree();
 
         _deposit(alice, aliceSession, 100 * USDT);
         _deposit(bob, bobSession, 100 * USDT);
@@ -922,6 +930,7 @@ contract LifecycleTest is Base {
         v[0] = InstantVault.VoidItem({id: b2.id, trade: b2.rec, reason: "cancelled"});
         vm.prank(operator);
         vault.voidTrades(v);
+        _sweepFees(EVENT);
         vault.withdrawFees();
 
         // a1: net 1,980 x 1.90 = 3,762 back. b1: lost 30. Fees: 20 + 30 cents.
@@ -933,10 +942,16 @@ contract LifecycleTest is Base {
         vault.exit();
         vm.prank(bob);
         vault.exit();
-        assertEq(_houseLocked(), 0, "nothing left locked");
-        uint256 free = _houseFree();
+        // a3 keeps its lock in the event's pool until anyone releases it; then the pool closes empty.
+        assertEq(_poolLocked(), 990 * CENT, "a3: net 4.95 at 3.00 locks 14.85 - 4.95");
+        vm.prank(makeAddr("anyone"));
+        vault.releaseStale(_ref(a3));
+        assertEq(_poolLocked(), 0, "nothing left locked");
+        vm.prank(allocator);
+        vault.closePool(EVENT);
+        uint256 t = _treasury();
         vm.prank(admin);
-        vault.withdrawHouse(admin, free);
+        vault.withdrawHouse(admin, t);
         assertEq(usdt.balanceOf(address(vault)), 0, "nothing stuck in the vault");
 
         // Alice: +17.62 net on a1 (37.62 back on 20), a2 tied, a3 refunded.

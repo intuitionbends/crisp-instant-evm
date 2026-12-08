@@ -4,13 +4,14 @@ pragma solidity 0.8.28;
 import {Base} from "./utils/Base.sol";
 import {InstantVault} from "../src/InstantVault.sol";
 
-/// @notice Replacing the operator, oracle and guardian keys: admin only, announced, and possible only after
-///         `keyChangeDelay` (24 hours, the recommended value, in these tests).
+/// @notice Replacing the operator, oracle, guardian and allocator keys: admin only, announced, and possible only
+///         after `keyChangeDelay` (24 hours, the recommended value, in these tests).
 contract KeyRotationTest is Base {
     uint8 constant OPERATOR = uint8(InstantVault.Role.Operator);
 
     address newOperator = makeAddr("newOperator");
     address newGuardian = makeAddr("newGuardian");
+    address newAllocator = makeAddr("newAllocator");
     uint256 newOracleKey;
     address newOracle;
 
@@ -144,6 +145,51 @@ contract KeyRotationTest is Base {
         assertTrue(paused);
     }
 
+    /// The allocator moves like the other keys: announced, after the delay, and the old key loses every power over
+    /// the pools at that moment.
+    function test_allocatorMoves() public {
+        uint256 t = vm.getBlockTimestamp();
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit InstantVault.KeyChangeProposed(InstantVault.Role.Allocator, allocator, newAllocator, uint64(t + 24 hours));
+        _propose(InstantVault.Role.Allocator, newAllocator);
+        vm.warp(t + 24 hours - 1);
+        vm.prank(admin);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.KeyChangeNotReady.selector, uint64(t + 24 hours)));
+        vault.executeKey(InstantVault.Role.Allocator);
+        // Until then the old key still acts.
+        vm.prank(allocator);
+        vault.openPool(OTHER_EVENT, 10 * USDT);
+        vm.warp(t + 24 hours);
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit InstantVault.KeyChanged(InstantVault.Role.Allocator, allocator, newAllocator);
+        _execute(InstantVault.Role.Allocator);
+        assertEq(vault.allocator(), newAllocator);
+        vm.startPrank(allocator);
+        vm.expectRevert(InstantVault.NotAllocator.selector);
+        vault.fundPool(OTHER_EVENT, 1 * USDT);
+        vm.expectRevert(InstantVault.NotAllocator.selector);
+        vault.sweepPool(OTHER_EVENT, 1 * USDT);
+        vm.expectRevert(InstantVault.NotAllocator.selector);
+        vault.closePool(OTHER_EVENT);
+        vm.expectRevert(InstantVault.NotAllocator.selector);
+        vault.openPool(bytes32(uint256(1003)), 0);
+        vm.stopPrank();
+        vm.prank(newAllocator);
+        vault.closePool(OTHER_EVENT);
+        assertFalse(_poolOpen(OTHER_EVENT));
+    }
+
+    /// Trades open in a pool stand across an allocator rotation and settle in it as before.
+    function test_openTradesStandAcrossAnAllocatorRotation() public {
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
+        _propose(InstantVault.Role.Allocator, newAllocator);
+        vm.warp(vm.getBlockTimestamp() + 24 hours);
+        _execute(InstantVault.Role.Allocator);
+        _settleOne(c, 9);
+        assertEq(vault.trades(c.id), bytes32(uint256(1)));
+        assertEq(_poolLocked(), 0);
+    }
+
     /// A stolen guardian key re-pausing the vault is ended by rotating the guardian.
     function test_aStolenGuardianIsRotatedOut() public {
         uint256 t = vm.getBlockTimestamp();
@@ -188,8 +234,8 @@ contract KeyRotationTest is Base {
     // ------------------------------------------------------------------------------------------ refusals
 
     function test_revert_onlyAdmin() public {
-        address[3] memory who = [operator, guardian, makeAddr("anyone")];
-        for (uint256 k; k < 3; ++k) {
+        address[4] memory who = [operator, guardian, allocator, makeAddr("anyone")];
+        for (uint256 k; k < 4; ++k) {
             vm.startPrank(who[k]);
             vm.expectRevert(InstantVault.NotAdmin.selector);
             vault.proposeKey(InstantVault.Role.Operator, who[k]);
@@ -222,6 +268,35 @@ contract KeyRotationTest is Base {
         vm.stopPrank();
     }
 
+    /// The allocator is never the operator's or the oracle's key, whichever role is proposed; the guardian may be.
+    function test_revert_allocatorMustDifferFromOperatorAndOracle() public {
+        vm.startPrank(admin);
+        vm.expectRevert(InstantVault.RolesMustDiffer.selector);
+        vault.proposeKey(InstantVault.Role.Allocator, operator);
+        vm.expectRevert(InstantVault.RolesMustDiffer.selector);
+        vault.proposeKey(InstantVault.Role.Allocator, oracle);
+        vm.expectRevert(InstantVault.RolesMustDiffer.selector);
+        vault.proposeKey(InstantVault.Role.Operator, allocator);
+        vm.expectRevert(InstantVault.RolesMustDiffer.selector);
+        vault.proposeKey(InstantVault.Role.Oracle, allocator);
+        vault.proposeKey(InstantVault.Role.Allocator, guardian);
+        vault.proposeKey(InstantVault.Role.Guardian, allocator);
+        vm.stopPrank();
+    }
+
+    /// The operator and the allocator proposed as the same new key: the first to take effect blocks the second.
+    function test_revert_allocatorMustDifferAtExecution() public {
+        address shared = makeAddr("shared");
+        _propose(InstantVault.Role.Allocator, shared);
+        _propose(InstantVault.Role.Operator, shared);
+        vm.warp(vm.getBlockTimestamp() + 24 hours);
+        _execute(InstantVault.Role.Operator);
+        vm.prank(admin);
+        vm.expectRevert(InstantVault.RolesMustDiffer.selector);
+        vault.executeKey(InstantVault.Role.Allocator);
+        assertEq(vault.allocator(), allocator);
+    }
+
     /// Both keys proposed as the same new address: the first to take effect blocks the second.
     function test_revert_operatorAndOracleMustDifferAtExecution() public {
         address shared = makeAddr("shared");
@@ -248,7 +323,7 @@ contract KeyRotationTest is Base {
 
     function testFuzz_nobodyButTheAdminRotates(address who, uint8 roleSeed, address key) public {
         vm.assume(who != admin && key != address(0));
-        InstantVault.Role role = InstantVault.Role(roleSeed % 3);
+        InstantVault.Role role = InstantVault.Role(roleSeed % 4);
         vm.prank(who);
         vm.expectRevert(InstantVault.NotAdmin.selector);
         vault.proposeKey(role, key);

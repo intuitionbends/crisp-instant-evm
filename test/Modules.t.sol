@@ -23,43 +23,52 @@ abstract contract ModuleBase is Base {
 
     function _toyOrder(address wallet, uint32 module, uint8 side, uint256 stake)
         internal
-        returns (InstantVault.Order memory)
+        returns (InstantVault.Order memory o)
     {
-        return InstantVault.Order({
-            wallet: wallet,
-            module: module,
-            marketId: TOY_MATCH,
-            side: side,
-            stake: stake,
-            minPriceX100: 101,
-            maxFeeBps: 500,
-            terms: "",
-            nonce: ++orderNonce,
-            deadline: uint64(block.timestamp + 60)
-        });
+        o.wallet = wallet;
+        o.module = module;
+        o.eventId = EVENT;
+        o.marketId = TOY_MATCH;
+        o.side = side;
+        o.stake = stake;
+        o.minPriceX100 = 101;
+        o.maxFeeBps = 500;
+        o.nonce = ++orderNonce;
+        o.deadline = uint64(block.timestamp + 60);
     }
 
     /// Opens a trade under `module` on one entry reading of the toy market. `state` is what that module returns.
     function _openUnder(uint32 module, uint8 side, uint256 stake, bytes32 state) internal returns (Opened memory c) {
         InstantVault.Order memory it = _toyOrder(alice, module, side, stake);
-        InstantVault.Fill memory o = _fill(it, aliceSessionKey, 190, 0, 0);
-        InstantVault.SignedReading memory r = _signedData(TOY_MATCH, seq++, 0, bytes32(0));
-        vm.prank(operator);
-        vault.openTrades(_one(o), _one(r));
-        (,,, uint32 epoch,,,) = vault.players(alice);
+        _fillToy(it);
         c.id = vault.hashOrder(it);
-        c.rec = InstantVault.TradeRecord({
-            wallet: alice,
-            module: module,
-            marketId: TOY_MATCH,
-            side: side,
-            stakeUnits: uint64(stake / CENT),
-            priceX100: 190,
-            feeBps: 0,
-            epoch: epoch,
-            state: state
-        });
+        c.rec = _toyRecord(module, side, stake, state);
         assertEq(vault.trades(c.id), vault.hashTrade(c.rec), "opened as expected");
+    }
+
+    function _fillToy(InstantVault.Order memory it) internal {
+        InstantVault.Fill[] memory fills = _one(_fill(it, aliceSessionKey, 190, 0, 0));
+        InstantVault.SignedReading[] memory rs = _one(_signedData(TOY_MATCH, seq++, 0, bytes32(0)));
+        vm.prank(operator);
+        vault.openTrades(fills, rs);
+    }
+
+    /// Alice's toy-market trade as the vault records it.
+    function _toyRecord(uint32 module, uint8 side, uint256 stake, bytes32 state)
+        internal
+        view
+        returns (InstantVault.TradeRecord memory rec)
+    {
+        (,,, uint32 epoch,,,) = vault.players(alice);
+        rec.wallet = alice;
+        rec.module = module;
+        rec.eventId = EVENT;
+        rec.marketId = TOY_MATCH;
+        rec.side = side;
+        rec.stakeUnits = uint64(stake / CENT);
+        rec.priceX100 = 190;
+        rec.epoch = epoch;
+        rec.state = state;
     }
 
     function _signedData(bytes32 m, uint64 s, int64 clock, bytes32 data)
@@ -68,7 +77,11 @@ abstract contract ModuleBase is Base {
         returns (InstantVault.SignedReading memory)
     {
         Reading memory r = Reading({marketId: m, seq: s, clock: clock, line: data});
-        return InstantVault.SignedReading({reading: r, signature: _sign(oracleKey, vault.hashReading(r))});
+        return InstantVault.SignedReading({
+            eventId: EVENT,
+            reading: r,
+            signature: _sign(oracleKey, vault.hashReading(EVENT, r))
+        });
     }
 
     /// Settles a toy-market trade on one evidence reading carrying `data` as its line.
@@ -366,7 +379,7 @@ contract ScopeTest is ModuleBase {
     }
 
     function test_everyToyOutcomeMovesTheRightMoney() public {
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         Opened memory w = _openUnder(2, 0, 1 * USDT, toy.STATE());
         _settleToy(w, bytes32(uint256(0))); // won: 1.90
         Opened memory l = _openUnder(2, 1, 1 * USDT, toy.STATE());
@@ -374,13 +387,13 @@ contract ScopeTest is ModuleBase {
         Opened memory lv = _openUnder(2, 2, 1 * USDT, toy.STATE());
         _settleToy(lv, bytes32(uint256(2))); // tied
         Opened memory v = _openUnder(2, 3, 1 * USDT, toy.STATE());
-        vm.expectEmit(true, true, false, true, address(vault));
-        emit InstantVault.TradeVoided(v.id, alice, toy.TOY_VOID(), 1 * USDT);
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit InstantVault.TradeVoided(v.id, alice, EVENT, toy.TOY_VOID(), 1 * USDT);
         _settleToy(v, bytes32(uint256(3))); // void, proven by the module
         // +0.90 on the win, -1 on the loss, nothing on tied and void.
         assertEq(_balance(alice), 100 * USDT - 10 * CENT);
-        assertEq(_houseFree(), houseBefore + 10 * CENT);
-        assertEq(_houseLocked(), 0);
+        assertEq(_poolFree(), houseBefore + 10 * CENT);
+        assertEq(_poolLocked(), 0);
     }
 
     function test_toyRefusalsCarryTheModuleCode() public {
@@ -431,14 +444,14 @@ contract HostileModuleTest is ModuleBase {
     }
 
     function _expectOpenFails(uint32 module) internal {
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         _openExpectRejected(
             _one(_fill(_toyOrder(alice, module, 0, 1 * USDT), aliceSessionKey, 190, 0, 0)),
             _one(_signedData(TOY_MATCH, seq, 0, 0)),
             0,
             InstantVault.Refusal.ModuleFailed
         );
-        assertEq(_houseFree(), houseBefore);
+        assertEq(_poolFree(), houseBefore);
     }
 
     function test_openFailuresRefuseOnlyTheirOwnOrder() public {
@@ -473,13 +486,13 @@ contract HostileModuleTest is ModuleBase {
     /// A module that always says won can pay only the trades opened under it, and only what the vault locked.
     function test_anAlwaysWinModuleIsBoundedByWhatWasLocked() public {
         Opened memory mine = _openOne(bob, bobSessionKey, 0, 10 * USDT, 190, 0, 0); // module 1, another player
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         Opened memory c = _openUnder(ALWAYS_WIN, 0, 10 * USDT, bytes32(uint256(1)));
-        assertEq(_houseFree(), houseBefore - 9 * USDT, "locked the liability");
+        assertEq(_poolFree(), houseBefore - 9 * USDT, "locked the liability");
         _settleToy(c, 0);
         assertEq(_balance(alice), 90 * USDT + 19 * USDT, "paid exactly stake x price");
-        assertEq(_houseFree(), houseBefore - 9 * USDT, "the house lost only what it locked");
-        assertEq(_houseLocked(), 9 * USDT, "bob's lock untouched");
+        assertEq(_poolFree(), houseBefore - 9 * USDT, "the house lost only what it locked");
+        assertEq(_poolLocked(), 9 * USDT, "bob's lock untouched");
         assertEq(vault.trades(mine.id), vault.hashTrade(mine.rec), "bob's trade untouched");
         assertEq(_balance(bob), 90 * USDT);
     }
@@ -504,7 +517,14 @@ contract HostileModuleTest is ModuleBase {
         vm.prank(alice);
         vault.exit();
         assertEq(usdt.balanceOf(alice), before + 100 * USDT, "every stake back");
-        assertEq(_houseLocked(), 0);
+        // c and d keep their locks in the pool until released; then nothing is left locked.
+        assertEq(_poolLocked(), 2 * 90 * CENT);
+        InstantVault.TradeRef[] memory refs = new InstantVault.TradeRef[](2);
+        refs[0] = InstantVault.TradeRef({id: c.id, trade: c.rec});
+        refs[1] = InstantVault.TradeRef({id: d.id, trade: d.rec});
+        vault.releaseStale(refs);
+        assertEq(_poolLocked(), 0);
+        assertEq(_poolTrades(EVENT), 0);
     }
 }
 

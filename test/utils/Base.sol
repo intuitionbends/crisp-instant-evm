@@ -7,9 +7,9 @@ import {Reading, Outcome} from "../../src/RuleModule.sol";
 import {UpDownModule} from "../../src/modules/UpDownModule.sol";
 import {MockUSDT, MockSmartAccount} from "./Mocks.sol";
 
-/// @notice Shared fixture: a vault on a mock 18-decimal USDT with module 1 (the line game) registered at deploy, an
-///         EOA player and a smart-wallet player, each with a session key, and helpers that sign permissions, orders
-///         and readings with Foundry's local keys.
+/// @notice Shared fixture: a vault on a mock 18-decimal USDT with module 1 (the line game) registered at deploy, a
+///         treasury, the default event's pool opened by the allocator, an EOA player and a smart-wallet player, each
+///         with a session key, and helpers that sign permissions, orders and readings with Foundry's local keys.
 abstract contract Base is Test {
     uint32 internal constant UPDOWN = 1; // module id of the line game
     uint32 internal constant LATE = 20; // the lateness limit players sign for (Dota's)
@@ -18,6 +18,12 @@ abstract contract Base is Test {
     uint256 internal constant USDT = 1e18;
     bytes32 internal constant MARKET = keccak256("dota:8123456789");
     bytes32 internal constant OTHER_MARKET = keccak256("dota:8000000001");
+    /// The default event (the engine numbers its events; this is row 1001) and a second one.
+    bytes32 internal constant EVENT = bytes32(uint256(1001));
+    bytes32 internal constant OTHER_EVENT = bytes32(uint256(1002));
+    /// What `setUp` puts in the treasury and, of that, in the default event's pool.
+    uint256 internal constant TREASURY_START = 200_000 * USDT;
+    uint256 internal constant POOL_START = 100_000 * USDT;
 
     InstantVault internal vault;
     UpDownModule internal updown;
@@ -26,6 +32,7 @@ abstract contract Base is Test {
     address internal admin = makeAddr("admin");
     address internal operator = makeAddr("operator");
     address internal guardian = makeAddr("guardian");
+    address internal allocator = makeAddr("allocator");
     address internal feeRecipient = makeAddr("feeRecipient");
     uint256 internal oracleKey;
     address internal oracle;
@@ -53,6 +60,7 @@ abstract contract Base is Test {
             operator: operator,
             oracle: oracle,
             guardian: guardian,
+            allocator: allocator,
             feeRecipient: feeRecipient,
             unit: CENT,
             feeLimitBps: 500,
@@ -90,9 +98,11 @@ abstract contract Base is Test {
         usdt.mint(admin, 1_000_000 * USDT);
         vm.startPrank(admin);
         usdt.approve(address(vault), type(uint256).max);
-        vault.fundHouse(100_000 * USDT);
+        vault.fundHouse(TREASURY_START);
         vault.setFeeBps(100);
         vm.stopPrank();
+        vm.prank(allocator);
+        vault.openPool(EVENT, POOL_START);
 
         for (uint256 k; k < 2; ++k) {
             address who = k == 0 ? alice : bob;
@@ -145,13 +155,27 @@ abstract contract Base is Test {
         return bytes32(uint256(int256(line)));
     }
 
+    /// A reading of `marketId` in the default event, signed by the oracle.
     function _reading(bytes32 marketId, uint64 s, int32 clock, int64 line)
         internal
         view
         returns (InstantVault.SignedReading memory)
     {
+        return _readingFor(EVENT, marketId, s, clock, line);
+    }
+
+    /// A reading of `marketId` in `eventId`, signed by the oracle.
+    function _readingFor(bytes32 eventId, bytes32 marketId, uint64 s, int32 clock, int64 line)
+        internal
+        view
+        returns (InstantVault.SignedReading memory)
+    {
         Reading memory r = Reading({marketId: marketId, seq: s, clock: int64(clock), line: _line(line)});
-        return InstantVault.SignedReading({reading: r, signature: _sign(oracleKey, vault.hashReading(r))});
+        return InstantVault.SignedReading({
+            eventId: eventId,
+            reading: r,
+            signature: _sign(oracleKey, vault.hashReading(eventId, r))
+        });
     }
 
     /// Module 1's terms, encoded here rather than by calling the module, so building an order makes no call.
@@ -163,13 +187,22 @@ abstract contract Base is Test {
         return abi.encode(duration, quotedSeq, entryLag, maxLate);
     }
 
+    /// An order on the default market of the default event.
     function _order(address wallet, uint8 side, uint256 stake, uint32 duration)
+        internal
+        returns (InstantVault.Order memory)
+    {
+        return _orderFor(EVENT, wallet, side, stake, duration);
+    }
+
+    function _orderFor(bytes32 eventId, address wallet, uint8 side, uint256 stake, uint32 duration)
         internal
         returns (InstantVault.Order memory)
     {
         return InstantVault.Order({
             wallet: wallet,
             module: UPDOWN,
+            eventId: eventId,
             marketId: MARKET,
             side: side,
             stake: stake,
@@ -248,6 +281,7 @@ abstract contract Base is Test {
         return InstantVault.TradeRecord({
             wallet: o.order.wallet,
             module: o.order.module,
+            eventId: o.order.eventId,
             marketId: o.order.marketId,
             side: o.order.side,
             stakeUnits: uint64(o.order.stake / CENT),
@@ -278,7 +312,8 @@ abstract contract Base is Test {
         });
     }
 
-    /// Opens one trade at entry clock 600 on a fresh reading with `entryLine`; returns its id and record.
+    /// Opens one trade in the default event at entry clock 600 on a fresh reading with `entryLine`; returns its id
+    /// and record.
     function _openOne(
         address wallet,
         uint256 sessionKey,
@@ -288,8 +323,22 @@ abstract contract Base is Test {
         uint16 feeBps,
         int64 entryLine
     ) internal returns (Opened memory r) {
-        InstantVault.SignedReading memory entry = _reading(MARKET, seq, 600, entryLine);
-        InstantVault.Fill memory o = _fill(_order(wallet, side, stake, 30), sessionKey, price, feeBps, 0);
+        return _openOneIn(EVENT, wallet, sessionKey, side, stake, price, feeBps, entryLine);
+    }
+
+    /// The same, in `eventId`.
+    function _openOneIn(
+        bytes32 eventId,
+        address wallet,
+        uint256 sessionKey,
+        uint8 side,
+        uint256 stake,
+        uint16 price,
+        uint16 feeBps,
+        int64 entryLine
+    ) internal returns (Opened memory r) {
+        InstantVault.SignedReading memory entry = _readingFor(eventId, MARKET, seq, 600, entryLine);
+        InstantVault.Fill memory o = _fill(_orderFor(eventId, wallet, side, stake, 30), sessionKey, price, feeBps, 0);
         (,,, uint32 epoch,,,) = vault.players(wallet);
         vm.prank(operator);
         vault.openTrades(_one(o), _one(entry));
@@ -308,12 +357,17 @@ abstract contract Base is Test {
     }
 
     function _settleAt(Opened memory c, int64 line, int32 prevClock, int32 settleClock) internal {
-        InstantVault.SignedReading memory p = _reading(c.rec.marketId, seq, prevClock, c.entryLine);
-        InstantVault.SignedReading memory q = _reading(c.rec.marketId, seq + 1, settleClock, line);
+        InstantVault.SignedReading memory p = _readingFor(c.rec.eventId, c.rec.marketId, seq, prevClock, c.entryLine);
+        InstantVault.SignedReading memory q = _readingFor(c.rec.eventId, c.rec.marketId, seq + 1, settleClock, line);
         seq += 2;
         InstantVault.SettleItem[] memory items = _settleItem(c);
         vm.prank(operator);
         vault.settleTrades(items, _two(p, q));
+    }
+
+    function _ref(Opened memory c) internal pure returns (InstantVault.TradeRef[] memory refs) {
+        refs = new InstantVault.TradeRef[](1);
+        refs[0] = InstantVault.TradeRef({id: c.id, trade: c.rec});
     }
 
     // ------------------------------------------------------------------------------------- batch outcomes
@@ -346,7 +400,7 @@ abstract contract Base is Test {
     }
 
     /// Opens a batch and asserts item `index` (trade `id`) was rejected for `why`, leaving its player and the
-    /// house as they were.
+    /// pools as they were.
     function _openExpectRejected(
         InstantVault.Fill[] memory items,
         InstantVault.SignedReading[] memory rs,
@@ -354,6 +408,11 @@ abstract contract Base is Test {
         InstantVault.Refusal why
     ) internal {
         _openExpectRejected(items, rs, index, why, 0);
+    }
+
+    /// What a rejected order must not move: its trade slot, its player's balance and open stake, and its pool.
+    function _snapshot(bytes32 id, address wallet, bytes32 eventId) internal view returns (bytes32) {
+        return keccak256(abi.encode(vault.trades(id), _balance(wallet), _openStake(wallet), _poolWord(eventId)));
     }
 
     /// The same, for a refusal by the module with its own `code`.
@@ -364,25 +423,43 @@ abstract contract Base is Test {
         InstantVault.Refusal why,
         uint16 code
     ) internal {
-        bytes32 id = vault.hashOrder(items[index].order);
-        address wallet = items[index].order.wallet;
-        bytes32 storedBefore = vault.trades(id);
-        uint256 balanceBefore = _balance(wallet);
-        uint256 openBefore = _openStake(wallet);
+        InstantVault.Order memory ord = items[index].order;
+        bytes32 id = vault.hashOrder(ord);
+        bytes32 before = _snapshot(id, ord.wallet, ord.eventId);
         vm.recordLogs();
         vm.prank(operator);
         vault.openTrades(items, rs);
+        _assertRejected(vm.getRecordedLogs(), id, ord.eventId, index, why, code);
+        if (items.length == 1) {
+            assertEq(_snapshot(id, ord.wallet, ord.eventId), before, "the rejected order moved something");
+        }
+    }
+
+    function _assertRejected(
+        Vm.Log[] memory logs,
+        bytes32 id,
+        bytes32 eventId,
+        uint256 index,
+        InstantVault.Refusal why,
+        uint16 code
+    ) internal pure {
         (bool found, uint256 gotIndex, InstantVault.Refusal gotWhy, uint16 gotCode) =
-            _eventWithCode(vm.getRecordedLogs(), InstantVault.OrderRejected.selector, id);
+            _eventWithCode(logs, InstantVault.OrderRejected.selector, id);
         assertTrue(found, "no OrderRejected");
         assertEq(gotIndex, index, "index");
         assertEq(uint8(gotWhy), uint8(why), "reason");
         assertEq(gotCode, code, "module code");
-        if (items.length == 1) {
-            assertEq(vault.trades(id), storedBefore, "trade stored");
-            assertEq(_balance(wallet), balanceBefore, "balance moved");
-            assertEq(_openStake(wallet), openBefore, "stake moved");
+        assertEq(_rejectedEvent(logs, id), eventId, "event id in OrderRejected");
+    }
+
+    /// The event id an OrderRejected for `id` carries (its third topic).
+    function _rejectedEvent(Vm.Log[] memory logs, bytes32 id) internal pure returns (bytes32) {
+        for (uint256 k; k < logs.length; ++k) {
+            if (logs[k].topics[0] == InstantVault.OrderRejected.selector && logs[k].topics[1] == id) {
+                return logs[k].topics[3];
+            }
         }
+        return bytes32(0);
     }
 
     // ------------------------------------------------------------------------------------------ views
@@ -396,16 +473,69 @@ abstract contract Base is Test {
         s = uint256(u) * CENT;
     }
 
-    function _houseFree() internal view returns (uint256 f) {
-        (f,) = vault.house();
+    /// The default event's pool: free money, in wei.
+    function _poolFree() internal view returns (uint256) {
+        return _poolFree(EVENT);
     }
 
-    function _houseLocked() internal view returns (uint256 l) {
-        (, l) = vault.house();
+    function _poolFree(bytes32 e) internal view returns (uint256) {
+        (uint64 f,,,,) = vault.pools(e);
+        return uint256(f) * CENT;
     }
 
-    function _fees() internal view returns (uint256 f) {
+    /// The default event's pool: locked money, in wei.
+    function _poolLocked() internal view returns (uint256) {
+        return _poolLocked(EVENT);
+    }
+
+    function _poolLocked(bytes32 e) internal view returns (uint256) {
+        (, uint64 l,,,) = vault.pools(e);
+        return uint256(l) * CENT;
+    }
+
+    function _poolFees(bytes32 e) internal view returns (uint256) {
+        (,, uint64 f,,) = vault.pools(e);
+        return uint256(f) * CENT;
+    }
+
+    function _poolTrades(bytes32 e) internal view returns (uint32 n) {
+        (,,, n,) = vault.pools(e);
+    }
+
+    function _poolOpen(bytes32 e) internal view returns (bool o) {
+        (,,,, o) = vault.pools(e);
+    }
+
+    /// The whole pool, as one word, to assert it did not move.
+    function _poolWord(bytes32 e) internal view returns (bytes32) {
+        (uint64 f, uint64 l, uint64 fe, uint32 n, bool o) = vault.pools(e);
+        return keccak256(abi.encode(f, l, fe, n, o));
+    }
+
+    /// The fee balance: what `withdrawFees` pays.
+    function _feeBalance() internal view returns (uint256 f) {
         (f,,,) = vault.state();
+    }
+
+    /// Every fee accrued and not yet withdrawn: the fee balance and what the two test events' pools hold.
+    function _fees() internal view returns (uint256) {
+        return _feeBalance() + _poolFees(EVENT) + _poolFees(OTHER_EVENT);
+    }
+
+    function _treasury() internal view returns (uint256) {
+        return vault.treasury();
+    }
+
+    /// Opens `e` as the allocator with `amount` from the treasury.
+    function _openPool(bytes32 e, uint256 amount) internal {
+        vm.prank(allocator);
+        vault.openPool(e, amount);
+    }
+
+    /// Moves the pool's fees to the fee balance (a sweep of none of its free money).
+    function _sweepFees(bytes32 e) internal {
+        vm.prank(allocator);
+        vault.sweepPool(e, 0);
     }
 
     function _dayLoss(address a) internal view returns (int64 d) {

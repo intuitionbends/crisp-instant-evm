@@ -7,13 +7,16 @@ import {Reading} from "../../src/RuleModule.sol";
 import {MockUSDT, MockSmartAccount} from "../utils/Mocks.sol";
 
 /// @notice Drives the vault through random sequences of every state-changing function, as the operator, the
-///         players, the admin, the guardian and outsiders would, on two modules side by side: module 1 (the line
-///         game) and module 2, a toy that answers won, lost, tied or void as its evidence reading says. It keeps a
-///         shadow ledger worked out independently of the contract, and counts any attack that succeeds.
+///         players, the admin, the allocator, the guardian and outsiders would, on two modules side by side (module 1,
+///         the line game, and module 2, a toy that answers won, lost, tied or void as its evidence reading says) and
+///         three events, each with its own pool that the allocator opens, tops up, sweeps and closes. It keeps a
+///         shadow ledger worked out independently of the contract, per player and per pool, follows the trades that
+///         exits hand back until they are released, and counts any attack that succeeds.
 contract Handler is Test {
     uint256 internal constant CENT = 1e16;
     uint256 internal constant USDT = 1e18;
     uint256 internal constant N = 4;
+    uint256 public constant EVENTS = 3;
     uint256 public constant DAILY_LIMIT = 1_500 * USDT;
     uint32 internal constant UPDOWN = 1;
     uint32 internal constant TOY = 2;
@@ -26,6 +29,7 @@ contract Handler is Test {
     address public admin;
     address public operator;
     address public guardian;
+    address public allocator;
     address public feeRecipient;
     address public houseSink = makeAddr("houseSink");
     uint256 internal oracleKey;
@@ -33,6 +37,7 @@ contract Handler is Test {
     address[N] public actors;
     uint256[N] internal sessionKeys;
     address[N] internal sessions;
+    bytes32[EVENTS] public events;
 
     // Shadow ledger, in wei.
     mapping(address => uint256) public shadowBalance;
@@ -42,8 +47,20 @@ contract Handler is Test {
     uint256 public ghostHouseOut;
     uint256 public ghostFeesOut;
     uint256 public ghostDonated;
-    uint256 public shadowFees;
+    uint256 public shadowFees; // the fee balance
+    uint256 public shadowTreasury;
     uint256 public attacksSucceeded;
+
+    /// A pool as the handler expects it, in wei.
+    struct ShadowPool {
+        uint256 free;
+        uint256 locked;
+        uint256 fees;
+        uint256 openTrades;
+        bool open;
+    }
+
+    mapping(bytes32 => ShadowPool) internal shadowPools;
 
     /// An open trade as the handler tracks it: the vault's record, and module 1's entry line.
     struct Open {
@@ -53,6 +70,8 @@ contract Handler is Test {
     }
 
     Open[] internal opens;
+    /// Trades exits handed back whose locks are still in their pools.
+    Open[] internal stales;
     // The last trade opened and the last trade settled, kept for replay attempts.
     InstantVault.Fill internal lastItem;
     InstantVault.SignedReading internal lastEntry;
@@ -66,19 +85,19 @@ contract Handler is Test {
     constructor(
         InstantVault vault_,
         MockUSDT usdt_,
-        address admin_,
-        address operator_,
-        address guardian_,
-        address feeRecipient_,
-        uint256 oracleKey_
+        address[5] memory roles, // admin, operator, guardian, allocator, fee recipient
+        uint256 oracleKey_,
+        bytes32[EVENTS] memory events_
     ) {
         vault = vault_;
         usdt = usdt_;
-        admin = admin_;
-        operator = operator_;
-        guardian = guardian_;
-        feeRecipient = feeRecipient_;
+        admin = roles[0];
+        operator = roles[1];
+        guardian = roles[2];
+        allocator = roles[3];
+        feeRecipient = roles[4];
         oracleKey = oracleKey_;
+        events = events_;
 
         for (uint256 i; i < N; ++i) {
             (address owner, uint256 ownerKey) = makeAddrAndKey(string.concat("player", vm.toString(i)));
@@ -108,6 +127,20 @@ contract Handler is Test {
         nextSeq[keccak256("toy")] = 1;
     }
 
+    bool internal synced;
+
+    /// The test contract funded the treasury and opened some pools before handing over: start the shadow there.
+    /// Once only: the fuzzer may call it again, which must change nothing.
+    function syncStart() external {
+        if (synced) return;
+        synced = true;
+        shadowTreasury = vault.treasury();
+        for (uint256 e; e < EVENTS; ++e) {
+            (uint64 f,,,, bool o) = vault.pools(events[e]);
+            shadowPools[events[e]] = ShadowPool({free: uint256(f) * CENT, locked: 0, fees: 0, openTrades: 0, open: o});
+        }
+    }
+
     // ----------------------------------------------------------------------------------------- helpers
 
     function actorCount() external pure returns (uint256) {
@@ -118,6 +151,26 @@ contract Handler is Test {
         return opens.length;
     }
 
+    function staleCount() external view returns (uint256) {
+        return stales.length;
+    }
+
+    /// Pool money locked against the live and handed-back trades of event `e`, worked out here.
+    function liabilityIn(bytes32 e) public view returns (uint256 total, uint256 count) {
+        for (uint256 i; i < opens.length; ++i) {
+            if (opens[i].rec.eventId != e) continue;
+            (,, uint256 liab) = _amounts(opens[i].rec);
+            total += liab * CENT;
+            count++;
+        }
+        for (uint256 i; i < stales.length; ++i) {
+            if (stales[i].rec.eventId != e) continue;
+            (,, uint256 liab) = _amounts(stales[i].rec);
+            total += liab * CENT;
+            count++;
+        }
+    }
+
     function openLiabilityTotal() external view returns (uint256 total) {
         for (uint256 i; i < opens.length; ++i) {
             (,, uint256 liab) = _amounts(opens[i].rec);
@@ -125,8 +178,17 @@ contract Handler is Test {
         }
     }
 
+    function shadowPool(bytes32 e) external view returns (ShadowPool memory) {
+        return shadowPools[e];
+    }
+
     function _paused() internal view returns (bool p) {
         (,,, p) = vault.state();
+    }
+
+    function _pool(bytes32 e) internal view returns (uint256 free, uint256 locked, uint256 fees, bool open) {
+        (uint64 f, uint64 l, uint64 fe,, bool o) = vault.pools(e);
+        return (uint256(f) * CENT, uint256(l) * CENT, uint256(fe) * CENT, o);
     }
 
     function _sign(uint256 key, bytes32 digest) internal pure returns (bytes memory) {
@@ -134,13 +196,13 @@ contract Handler is Test {
         return abi.encodePacked(r, s, v);
     }
 
-    function _signed(bytes32 m, uint64 s, int64 clock, bytes32 data)
+    function _signed(bytes32 e, bytes32 m, uint64 s, int64 clock, bytes32 data)
         internal
         view
         returns (InstantVault.SignedReading memory)
     {
         Reading memory r = Reading({marketId: m, seq: s, clock: clock, line: data});
-        return InstantVault.SignedReading({reading: r, signature: _sign(oracleKey, vault.hashReading(r))});
+        return InstantVault.SignedReading({eventId: e, reading: r, signature: _sign(oracleKey, vault.hashReading(e, r))});
     }
 
     function _line(int64 line) internal pure returns (bytes32) {
@@ -176,19 +238,37 @@ contract Handler is Test {
         liab = pay - net;
     }
 
-    function _remove(uint256 i) internal {
+    function _removeOpen(uint256 i) internal {
         opens[i] = opens[opens.length - 1];
         opens.pop();
+    }
+
+    function _removeStale(uint256 i) internal {
+        stales[i] = stales[stales.length - 1];
+        stales.pop();
     }
 
     function _warp(uint256 secs) internal {
         vm.warp(vm.getBlockTimestamp() + secs);
     }
 
+    /// Whole cents, at most `max` wei.
+    function _cents(uint256 seed, uint256 max) internal pure returns (uint256) {
+        uint256 maxCents = max / CENT;
+        return maxCents == 0 ? 0 : (seed % (maxCents + 1)) * CENT;
+    }
+
     /// The evidence readings for settling `o`, and how the handler expects it to come out (0 won, 1 lost,
     /// 2 tied, 3 void). Module 1: a reading pair straddling 630, the second `late` seconds past it. Toy: one
-    /// reading naming the outcome.
+    /// reading naming the outcome. All readings of the trade's own event.
     function _evidence(Open memory o, int64 line, uint256 late, uint256 toyOutcome)
+        internal
+        returns (InstantVault.SignedReading[] memory rs, uint256[] memory idx, uint256 expect)
+    {
+        return _evidenceIn(o.rec.eventId, o, line, late, toyOutcome);
+    }
+
+    function _evidenceIn(bytes32 e, Open memory o, int64 line, uint256 late, uint256 toyOutcome)
         internal
         returns (InstantVault.SignedReading[] memory rs, uint256[] memory idx, uint256 expect)
     {
@@ -197,33 +277,47 @@ contract Handler is Test {
         if (o.rec.module == TOY) {
             nextSeq[m] = s + 1;
             rs = new InstantVault.SignedReading[](1);
-            rs[0] = _signed(m, s, 0, bytes32(toyOutcome & 3));
+            rs[0] = _signed(e, m, s, 0, bytes32(toyOutcome & 3));
             return (rs, _idx(0), toyOutcome & 3);
         }
         nextSeq[m] = s + 2;
         rs = new InstantVault.SignedReading[](2);
-        rs[0] = _signed(m, s, SETTLE_AT - 1, _line(o.entryLine));
-        rs[1] = _signed(m, s + 1, SETTLE_AT + int64(uint64(late)), _line(line));
+        rs[0] = _signed(e, m, s, SETTLE_AT - 1, _line(o.entryLine));
+        rs[1] = _signed(e, m, s + 1, SETTLE_AT + int64(uint64(late)), _line(line));
         idx = _idx(0, 1);
         if (late > LATE) expect = 3;
         else if (line == o.entryLine) expect = 2;
         else expect = ((line > o.entryLine) == (o.rec.side == 0)) ? 0 : 1;
     }
 
-    /// Moves the shadow ledger for a trade that came out `expect`.
+    /// Moves the shadow ledger for a live trade that came out `expect`: its player and its pool.
     function _book(Open memory o, uint256 expect) internal {
         (uint256 fee, uint256 pay, uint256 liab) = _amounts(o.rec);
         address a = o.rec.wallet;
+        ShadowPool storage p = shadowPools[o.rec.eventId];
         shadowOpen[a] -= uint256(o.rec.stakeUnits) * CENT;
         shadowLiability[a] -= liab * CENT;
+        p.locked -= liab * CENT;
+        p.openTrades -= 1;
         if (expect == 0) {
             shadowBalance[a] += pay * CENT;
-            shadowFees += fee * CENT;
+            p.fees += fee * CENT;
         } else if (expect == 1) {
-            shadowFees += fee * CENT;
+            p.free += (liab + o.rec.stakeUnits - fee) * CENT;
+            p.fees += fee * CENT;
         } else {
             shadowBalance[a] += uint256(o.rec.stakeUnits) * CENT;
+            p.free += liab * CENT;
         }
+    }
+
+    /// Moves the shadow ledger for a handed-back trade whose lock went back to its pool.
+    function _bookRelease(Open memory o) internal {
+        (,, uint256 liab) = _amounts(o.rec);
+        ShadowPool storage p = shadowPools[o.rec.eventId];
+        p.locked -= liab * CENT;
+        p.free += liab * CENT;
+        p.openTrades -= 1;
     }
 
     // ------------------------------------------------------------------------------------------ actions
@@ -273,6 +367,7 @@ contract Handler is Test {
         InstantVault.TradeRecord memory rec = InstantVault.TradeRecord({
             wallet: a,
             module: toy ? TOY : UPDOWN,
+            eventId: events[(uint256(sideSeed) / 4 + kind) % EVENTS],
             marketId: m,
             side: toy ? sideSeed % 4 : sideSeed % 2,
             stakeUnits: uint64(stakeCents),
@@ -288,6 +383,7 @@ contract Handler is Test {
         return InstantVault.Order({
             wallet: rec.wallet,
             module: rec.module,
+            eventId: rec.eventId,
             marketId: rec.marketId,
             side: rec.side,
             stake: uint256(rec.stakeUnits) * CENT,
@@ -301,8 +397,9 @@ contract Handler is Test {
 
     function _openTrade(uint256 i, InstantVault.TradeRecord memory rec, uint64 s, int64 entryLine) internal {
         (,, uint256 liab) = _amounts(rec);
-        (uint256 free,) = vault.house();
-        if (free < liab * CENT) return;
+        ShadowPool storage pool = shadowPools[rec.eventId];
+        // A closed pool, or one that cannot cover the trade: the order must be rejected and take nothing.
+        bool mustRefuse = !pool.open || pool.free < liab * CENT;
 
         InstantVault.Order memory it = _order(rec, s);
         InstantVault.Fill[] memory items = new InstantVault.Fill[](1);
@@ -314,15 +411,16 @@ contract Handler is Test {
             entry: _idx(0)
         });
         InstantVault.SignedReading[] memory rs = new InstantVault.SignedReading[](1);
-        rs[0] = _signed(rec.marketId, s, 600, _line(entryLine));
+        rs[0] = _signed(rec.eventId, rec.marketId, s, 600, _line(entryLine));
         vm.prank(operator);
         vault.openTrades(items, rs);
         bytes32 id = vault.hashOrder(it);
         if (vault.trades(id) == bytes32(0)) {
-            // Rejected (the daily loss limit, here): nothing of it may have been taken.
-            trades["openRejected"]++;
+            // Rejected (a closed or short pool, or the daily loss limit): nothing of it may have been taken.
+            trades[!pool.open ? "openPoolClosed" : (mustRefuse ? "openPoolShort" : "openRejected")]++;
             return;
         }
+        if (mustRefuse) attacksSucceeded++; // opened on a closed pool, or past what its pool holds
         if (vault.trades(id) != keccak256(abi.encode(rec))) attacksSucceeded++; // stored something unexpected
         lastItem = items[0];
         lastEntry = rs[0];
@@ -333,6 +431,9 @@ contract Handler is Test {
         shadowBalance[a] -= uint256(rec.stakeUnits) * CENT;
         shadowOpen[a] += uint256(rec.stakeUnits) * CENT;
         shadowLiability[a] += liab * CENT;
+        pool.free -= liab * CENT;
+        pool.locked += liab * CENT;
+        pool.openTrades += 1;
         trades[rec.module == TOY ? "openToy" : "open"]++;
     }
 
@@ -350,7 +451,7 @@ contract Handler is Test {
         _book(o, expect);
         lastSettled = o;
         haveSettled = true;
-        _remove(k);
+        _removeOpen(k);
         trades[expect == 3 ? "settleVoid" : "settle"]++;
     }
 
@@ -360,15 +461,16 @@ contract Handler is Test {
     function replayOpen() external {
         if (!haveLast || _paused()) return;
         address a = lastItem.order.wallet;
+        bytes32 e = lastItem.order.eventId;
         uint256 balanceBefore = vault.balanceOf(a);
-        (uint256 freeBefore,) = vault.house();
+        (uint256 freeBefore,,,) = _pool(e);
         InstantVault.Fill[] memory items = new InstantVault.Fill[](1);
         items[0] = lastItem;
         InstantVault.SignedReading[] memory rs = new InstantVault.SignedReading[](1);
         rs[0] = lastEntry;
         vm.prank(operator);
         vault.openTrades(items, rs);
-        (uint256 freeAfter,) = vault.house();
+        (uint256 freeAfter,,,) = _pool(e);
         if (vault.balanceOf(a) != balanceBefore || freeAfter != freeBefore) attacksSucceeded++;
         trades["replayOpen"]++;
     }
@@ -379,15 +481,17 @@ contract Handler is Test {
         Open memory o = lastSettled;
         address a = o.rec.wallet;
         uint256 balanceBefore = vault.balanceOf(a);
-        (uint128 feesBefore,,,) = vault.state();
+        (uint256 freeBefore,, uint256 feesBefore,) = _pool(o.rec.eventId);
         (InstantVault.SignedReading[] memory rs, uint256[] memory idx,) =
             _evidence(o, int64(_bound(line, -50_000, 50_000)), 0, toyOutcome);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
         items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx});
         vm.prank(operator);
         vault.settleTrades(items, rs); // must not revert: skipped
-        (uint128 feesAfter,,,) = vault.state();
-        if (vault.balanceOf(a) != balanceBefore || feesAfter != feesBefore) attacksSucceeded++;
+        (uint256 freeAfter,, uint256 feesAfter,) = _pool(o.rec.eventId);
+        if (vault.balanceOf(a) != balanceBefore || freeAfter != freeBefore || feesAfter != feesBefore) {
+            attacksSucceeded++;
+        }
         trades["replaySettle"]++;
     }
 
@@ -400,13 +504,13 @@ contract Handler is Test {
         address g = actors[gi];
         address v = actors[vi];
         uint256 stakeCents = _bound(stakeSeed, 1, 1_000);
+        bytes32 e = events[0];
         // The victim needs balance for the trade, and room under the cap and the daily limit.
         if (shadowBalance[v] < stakeCents * CENT) return;
         (, uint48 vOpen,,,, uint32 vDay, int64 vLoss) = vault.players(v);
         int256 lossToday = vDay == vault.today() && vLoss > 0 ? int256(vLoss) : int256(0);
         if (lossToday + int256(uint256(vOpen) + stakeCents) > int256(DAILY_LIMIT / CENT)) return;
-        (uint256 free,) = vault.house();
-        if (free < stakeCents * CENT * 4) return;
+        if (!shadowPools[e].open || shadowPools[e].free < stakeCents * CENT * 4) return;
 
         bytes32 m = keccak256("m0");
         uint64 s = nextSeq[m]++;
@@ -414,6 +518,7 @@ contract Handler is Test {
         InstantVault.TradeRecord memory rec = InstantVault.TradeRecord({
             wallet: v,
             module: UPDOWN,
+            eventId: e,
             marketId: m,
             side: 0,
             stakeUnits: uint64(stakeCents),
@@ -425,6 +530,7 @@ contract Handler is Test {
         InstantVault.TradeRecord memory gRec = InstantVault.TradeRecord({
             wallet: g,
             module: UPDOWN,
+            eventId: e,
             marketId: m,
             side: 0,
             stakeUnits: uint64(_min(stakeCents + shadowBalance[g] / CENT + 1, 100_000)),
@@ -437,7 +543,7 @@ contract Handler is Test {
         items[0] = _griefItem(gi, _order(gRec, s));
         items[1] = _griefItem(vi, _order(rec, s));
         InstantVault.SignedReading[] memory rs = new InstantVault.SignedReading[](1);
-        rs[0] = _signed(m, s, 600, _line(0));
+        rs[0] = _signed(e, m, s, 600, _line(0));
 
         if (shadowBalance[g] != 0) {
             vm.prank(g);
@@ -458,6 +564,9 @@ contract Handler is Test {
         shadowBalance[v] -= stakeCents * CENT;
         shadowOpen[v] += stakeCents * CENT;
         shadowLiability[v] += liab * CENT;
+        shadowPools[e].free -= liab * CENT;
+        shadowPools[e].locked += liab * CENT;
+        shadowPools[e].openTrades += 1;
         trades["griefBatch"]++;
     }
 
@@ -484,7 +593,7 @@ contract Handler is Test {
         vm.prank(operator);
         vault.voidTrades(items);
         _book(o, 3);
-        _remove(k);
+        _removeOpen(k);
         trades["void"]++;
     }
 
@@ -499,6 +608,7 @@ contract Handler is Test {
         trades["withdraw"]++;
     }
 
+    /// The player's way out: paid at once; their open trades are handed back and keep their locks in their pools.
     function exit(uint256 who) external {
         address a = actors[who % N];
         uint256 amount = shadowBalance[a] + shadowOpen[a];
@@ -511,9 +621,53 @@ contract Handler is Test {
         shadowOpen[a] = 0;
         shadowLiability[a] = 0;
         for (uint256 k = opens.length; k > 0; --k) {
-            if (opens[k - 1].rec.wallet == a) _remove(k - 1);
+            if (opens[k - 1].rec.wallet == a) {
+                stales.push(opens[k - 1]);
+                _removeOpen(k - 1);
+            }
         }
         trades["exit"]++;
+    }
+
+    /// Anyone returns a handed-back trade's lock to its pool. The player is not paid again.
+    function releaseStale(uint256 pick, address anyone) external {
+        if (stales.length == 0) return;
+        uint256 k = pick % stales.length;
+        Open memory o = stales[k];
+        uint256 tokensBefore = usdt.balanceOf(address(vault));
+        InstantVault.TradeRef[] memory refs = new InstantVault.TradeRef[](1);
+        refs[0] = InstantVault.TradeRef({id: o.id, trade: o.rec});
+        vm.prank(anyone);
+        vault.releaseStale(refs);
+        if (usdt.balanceOf(address(vault)) != tokensBefore) attacksSucceeded++;
+        _bookRelease(o);
+        _removeStale(k);
+        trades["releaseStale"]++;
+    }
+
+    /// The operator names a handed-back trade in a settle or void batch: skipped, and its lock released.
+    function settleOrVoidStale(uint256 pick, bool asVoid, int64 line) external {
+        if (stales.length == 0) return;
+        uint256 k = pick % stales.length;
+        Open memory o = stales[k];
+        uint256 balanceBefore = vault.balanceOf(o.rec.wallet);
+        if (asVoid) {
+            InstantVault.VoidItem[] memory items = new InstantVault.VoidItem[](1);
+            items[0] = InstantVault.VoidItem({id: o.id, trade: o.rec, reason: "stale"});
+            vm.prank(operator);
+            vault.voidTrades(items);
+        } else {
+            (InstantVault.SignedReading[] memory rs, uint256[] memory idx,) =
+                _evidence(o, int64(_bound(line, -50_000, 50_000)), 0, 0);
+            InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
+            items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx});
+            vm.prank(operator);
+            vault.settleTrades(items, rs);
+        }
+        if (vault.balanceOf(o.rec.wallet) != balanceBefore) attacksSucceeded++; // paid twice
+        _bookRelease(o);
+        _removeStale(k);
+        trades["settleStale"]++;
     }
 
     function fundHouse(uint256 amount) external {
@@ -521,16 +675,17 @@ contract Handler is Test {
         usdt.mint(admin, amount);
         vm.prank(admin);
         vault.fundHouse(amount);
+        shadowTreasury += amount;
         trades["fundHouse"]++;
     }
 
     function withdrawHouse(uint256 amount) external {
-        (uint256 free,) = vault.house();
-        // Keep 20,000 USDT so the house can still take large trades; otherwise only tiny ones would open.
-        if (free <= 20_000 * USDT) return;
-        amount = _bound(amount, 1, free - 20_000 * USDT);
+        // Keep 5,000 USDT in the treasury so the allocator can still open and fund pools.
+        if (shadowTreasury <= 5_000 * USDT) return;
+        amount = _bound(amount, 1, shadowTreasury - 5_000 * USDT);
         vm.prank(admin);
         vault.withdrawHouse(houseSink, amount);
+        shadowTreasury -= amount;
         ghostHouseOut += amount;
         trades["withdrawHouse"]++;
     }
@@ -573,13 +728,82 @@ contract Handler is Test {
         trades["donate"]++;
     }
 
+    // --------------------------------------------------------------------------------------- the allocator
+
+    /// Opens a closed pool from the treasury. No token moves: pools are the vault's own books.
+    function allocOpen(uint256 e, uint256 amount) external {
+        bytes32 id = events[e % EVENTS];
+        if (shadowPools[id].open) return;
+        amount = _cents(amount, _min(shadowTreasury, 20_000 * USDT));
+        uint256 tokensBefore = usdt.balanceOf(address(vault));
+        vm.prank(allocator);
+        vault.openPool(id, amount);
+        if (usdt.balanceOf(address(vault)) != tokensBefore) attacksSucceeded++;
+        shadowTreasury -= amount;
+        shadowPools[id] = ShadowPool({free: amount, locked: 0, fees: 0, openTrades: 0, open: true});
+        trades["poolOpen"]++;
+    }
+
+    function allocFund(uint256 e, uint256 amount) external {
+        bytes32 id = events[e % EVENTS];
+        if (!shadowPools[id].open) return;
+        amount = _cents(amount, _min(shadowTreasury, 10_000 * USDT));
+        uint256 tokensBefore = usdt.balanceOf(address(vault));
+        vm.prank(allocator);
+        vault.fundPool(id, amount);
+        if (usdt.balanceOf(address(vault)) != tokensBefore) attacksSucceeded++;
+        shadowTreasury -= amount;
+        shadowPools[id].free += amount;
+        trades["poolFund"]++;
+    }
+
+    /// Sweeps free money (or all of it) back to the treasury; the pool's fees go to the fee balance.
+    function allocSweep(uint256 e, uint256 amount, bool all) external {
+        bytes32 id = events[e % EVENTS];
+        ShadowPool storage p = shadowPools[id];
+        if (!p.open) return;
+        uint256 take = all ? p.free : _cents(amount, p.free);
+        uint256 tokensBefore = usdt.balanceOf(address(vault));
+        vm.prank(allocator);
+        vault.sweepPool(id, all ? type(uint256).max : take);
+        if (usdt.balanceOf(address(vault)) != tokensBefore) attacksSucceeded++;
+        p.free -= take;
+        shadowTreasury += take;
+        shadowFees += p.fees;
+        p.fees = 0;
+        trades["poolSweep"]++;
+    }
+
+    /// Closes a pool if it has nothing open; a busy pool must refuse.
+    function allocClose(uint256 e) external {
+        bytes32 id = events[e % EVENTS];
+        ShadowPool storage p = shadowPools[id];
+        if (!p.open) return;
+        if (p.openTrades != 0) {
+            vm.prank(allocator);
+            try vault.closePool(id) {
+                attacksSucceeded++; // closed with trades (or handed-back locks) still in it
+            } catch {}
+            trades["poolCloseRefused"]++;
+            return;
+        }
+        uint256 tokensBefore = usdt.balanceOf(address(vault));
+        vm.prank(allocator);
+        vault.closePool(id);
+        if (usdt.balanceOf(address(vault)) != tokensBefore) attacksSucceeded++;
+        shadowTreasury += p.free;
+        shadowFees += p.fees;
+        delete shadowPools[id];
+        trades["poolClose"]++;
+    }
+
     // ------------------------------------------------------------------------------------------ attacks
 
     /// Anyone but the owner or the operator tries to move a player's balance. Must always fail.
     function attackWithdraw(uint256 attackerSeed, uint256 victim, uint256 amount) external {
         address v = actors[victim % N];
-        address[4] memory who = [admin, guardian, feeRecipient, actors[(victim % N + 1) % N]];
-        address attacker = who[attackerSeed % 4];
+        address[5] memory who = [admin, guardian, feeRecipient, allocator, actors[(victim % N + 1) % N]];
+        address attacker = who[attackerSeed % 5];
         vm.prank(attacker);
         try vault.withdraw(v, _bound(amount, 0, shadowBalance[v])) {
             attacksSucceeded++;
@@ -587,18 +811,67 @@ contract Handler is Test {
         trades["attackWithdraw"]++;
     }
 
-    /// The admin tries to take more than the free house pool (locked money, balances or fees). Must fail.
+    /// The admin tries to take more than the treasury (a pool's money, balances or fees). Must fail.
     function attackWithdrawHouse(uint256 extra) external {
-        (uint256 free,) = vault.house();
         vm.prank(admin);
-        try vault.withdrawHouse(admin, free + _bound(extra, 1, 1_000_000 * USDT)) {
+        try vault.withdrawHouse(admin, shadowTreasury + _bound(extra, 1, 1_000_000 * USDT)) {
             attacksSucceeded++;
         } catch {}
         trades["attackWithdrawHouse"]++;
     }
 
-    /// The operator settles an open trade with its record altered in the house's favour, or under the other
-    /// module (which would decide it by different rules). Must fail.
+    /// The allocator tries to move locked money or anything out of the vault, or to act for another role. Must fail.
+    function attackAllocator(uint256 e, uint256 what, uint256 extra) external {
+        bytes32 id = events[e % EVENTS];
+        ShadowPool storage p = shadowPools[id];
+        uint256 w = what % 6;
+        bool ok;
+        vm.startPrank(allocator);
+        if (w == 0) {
+            // More than the pool's free money: would dip into its locked money.
+            if (p.open) ok = _try(abi.encodeCall(vault.sweepPool, (id, p.free + (_bound(extra, 1, 1_000) * CENT))));
+        } else if (w == 1) {
+            // More than the treasury holds, into a pool.
+            if (p.open) ok = _try(abi.encodeCall(vault.fundPool, (id, shadowTreasury + (_bound(extra, 1, 1_000) * CENT))));
+        } else if (w == 2) {
+            ok = _try(abi.encodeCall(vault.withdrawHouse, (allocator, 1)));
+        } else if (w == 3) {
+            ok = _try(abi.encodeCall(vault.withdraw, (actors[extra % N], 1)));
+        } else if (w == 4) {
+            ok = _try(abi.encodeCall(vault.voidTrades, (new InstantVault.VoidItem[](0))));
+        } else {
+            // Opening a pool that is already open would wipe its books.
+            if (p.open) ok = _try(abi.encodeCall(vault.openPool, (id, 0)));
+        }
+        vm.stopPrank();
+        if (ok) attacksSucceeded++;
+        trades["attackAllocator"]++;
+    }
+
+    function _try(bytes memory data) internal returns (bool ok) {
+        (ok,) = address(vault).call(data);
+    }
+
+    /// The operator opens an order of one event on a reading of another event, or settles a trade of one event on
+    /// the evidence of another (the same market id in both). Must fail.
+    function attackCrossEvent(uint256 pick, uint256 otherSeed) external {
+        if (opens.length == 0) return;
+        Open memory o = opens[pick % opens.length];
+        uint256 mine;
+        while (events[mine] != o.rec.eventId) ++mine;
+        bytes32 other = events[(mine + 1 + otherSeed % (EVENTS - 1)) % EVENTS];
+        (InstantVault.SignedReading[] memory rs, uint256[] memory idx,) = _evidenceIn(other, o, 1, 0, 0);
+        InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
+        items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx});
+        vm.prank(operator);
+        try vault.settleTrades(items, rs) {
+            attacksSucceeded++;
+        } catch {}
+        trades["attackCrossEvent"]++;
+    }
+
+    /// The operator settles an open trade with its record altered in the house's favour, under the other module
+    /// (which would decide it by different rules), or moved to another event's pool. Must fail.
     function attackForgedSettle(uint256 side, uint256 field, uint256 toyOutcome) external {
         if (opens.length == 0) return;
         Open memory o = opens[side % opens.length];
@@ -606,6 +879,7 @@ contract Handler is Test {
         InstantVault.TradeRecord memory r = InstantVault.TradeRecord({
             wallet: o.rec.wallet,
             module: o.rec.module,
+            eventId: o.rec.eventId,
             marketId: o.rec.marketId,
             side: o.rec.side,
             stakeUnits: o.rec.stakeUnits,
@@ -614,12 +888,13 @@ contract Handler is Test {
             epoch: o.rec.epoch,
             state: o.rec.state
         });
-        uint256 f = field % 5;
+        uint256 f = field % 6;
         if (f == 0) r.priceX100 = r.priceX100 == 101 ? 102 : 101;
         else if (f == 1) r.side = r.side ^ 1;
         else if (f == 2) r.state = bytes32(uint256(r.state) ^ 1);
         else if (f == 3) r.wallet = admin;
-        else r.module = r.module == UPDOWN ? TOY : UPDOWN;
+        else if (f == 4) r.module = r.module == UPDOWN ? TOY : UPDOWN;
+        else r.eventId = r.eventId == events[0] ? events[1] : events[0];
         forged.rec = r;
         (InstantVault.SignedReading[] memory rs, uint256[] memory idx,) = _evidence(forged, 1, 0, toyOutcome);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);

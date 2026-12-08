@@ -12,6 +12,7 @@ contract ConstructorTest is Base {
         assertEq(vault.operator(), operator);
         assertEq(vault.oracle(), oracle);
         assertEq(vault.guardian(), guardian);
+        assertEq(vault.allocator(), allocator);
         assertEq(vault.feeRecipient(), feeRecipient);
         assertEq(vault.unit(), CENT);
         assertEq(vault.feeLimitBps(), 500);
@@ -25,10 +26,27 @@ contract ConstructorTest is Base {
         assertTrue(open);
         assertEq(updown.maxLateCap(), 120);
         assertEq(updown.maxEntryLagCap(), 10);
+        // setUp funded the treasury and opened the default event's pool from it.
+        assertEq(_treasury(), TREASURY_START - POOL_START);
+        assertEq(_poolFree(), POOL_START);
+        assertTrue(_poolOpen(EVENT));
+        assertFalse(_poolOpen(OTHER_EVENT));
+    }
+
+    function test_freshVaultHoldsNothing() public {
+        InstantVault v = _newVault(_config());
+        assertEq(v.treasury(), 0);
+        (uint64 f, uint64 l, uint64 fe, uint32 n, bool o) = v.pools(EVENT);
+        assertEq(uint256(f) + l + fe + n, 0);
+        assertFalse(o);
+        (uint128 fees,, uint16 bps, bool paused) = v.state();
+        assertEq(fees, 0);
+        assertEq(bps, 0);
+        assertFalse(paused);
     }
 
     function test_revert_zeroAddresses() public {
-        for (uint256 k; k < 6; ++k) {
+        for (uint256 k; k < 7; ++k) {
             InstantVault.Config memory c = _config();
             if (k == 0) c.token = address(0);
             if (k == 1) c.admin = address(0);
@@ -36,9 +54,27 @@ contract ConstructorTest is Base {
             if (k == 3) c.oracle = address(0);
             if (k == 4) c.guardian = address(0);
             if (k == 5) c.feeRecipient = address(0);
+            if (k == 6) c.allocator = address(0);
             vm.expectRevert(InstantVault.ZeroAddress.selector);
             _newVault(c);
         }
+    }
+
+    /// The operator, the oracle and the allocator must be three different keys; the guardian and the admin may be
+    /// any of them.
+    function test_revert_rolesMustDiffer() public {
+        for (uint256 k; k < 3; ++k) {
+            InstantVault.Config memory c = _config();
+            if (k == 0) c.oracle = c.operator;
+            if (k == 1) c.allocator = c.operator;
+            if (k == 2) c.allocator = c.oracle;
+            vm.expectRevert(InstantVault.RolesMustDiffer.selector);
+            _newVault(c);
+        }
+        InstantVault.Config memory ok = _config();
+        ok.allocator = ok.admin;
+        ok.guardian = ok.admin;
+        assertEq(_newVault(ok).allocator(), admin);
     }
 
     function test_revert_badConfig() public {
@@ -315,9 +351,9 @@ contract OpenTest is Base {
         InstantVault.Refusal why,
         uint16 code
     ) internal {
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         _openExpectRejected(_one(o), _one(r), 0, why, code);
-        assertEq(_houseFree(), houseBefore, "house moved");
+        assertEq(_poolFree(), houseBefore, "house moved");
     }
 
     function _entry() internal view returns (InstantVault.SignedReading memory) {
@@ -325,13 +361,13 @@ contract OpenTest is Base {
     }
 
     function test_openLocksStakeAndLiability() public {
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 100, 1_000);
         // fee 1% of 1,000 cents = 10; net 990; payout 1,881; liability 891 cents.
         assertEq(_balance(alice), 490 * USDT);
         assertEq(_openStake(alice), 10 * USDT);
-        assertEq(_houseLocked(), 891 * CENT);
-        assertEq(_houseFree(), houseBefore - 891 * CENT);
+        assertEq(_poolLocked(), 891 * CENT);
+        assertEq(_poolFree(), houseBefore - 891 * CENT);
         assertEq(vault.trades(c.id), vault.hashTrade(c.rec));
         assertEq(c.settleAt, 630);
     }
@@ -374,7 +410,7 @@ contract OpenTest is Base {
 
     function test_revert_badReading() public {
         InstantVault.SignedReading memory r = _entry();
-        r.signature = _sign(aliceKey, vault.hashReading(r.reading)); // not the oracle
+        r.signature = _sign(aliceKey, vault.hashReading(r.eventId, r.reading)); // not the oracle
         InstantVault.Fill memory o = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
         vm.prank(operator);
         vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 0));
@@ -383,6 +419,13 @@ contract OpenTest is Base {
         // A reading altered after the oracle signed it.
         r = _entry();
         r.reading.line = bytes32(uint256(r.reading.line) ^ 1);
+        vm.prank(operator);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 0));
+        vault.openTrades(_one(o), _one(r));
+
+        // A reading moved to another event after the oracle signed it: the event id is part of what it signs.
+        r = _entry();
+        r.eventId = OTHER_EVENT;
         vm.prank(operator);
         vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 0));
         vault.openTrades(_one(o), _one(r));
@@ -545,31 +588,32 @@ contract OpenTest is Base {
     }
 
     function test_revert_houseShort() public {
-        uint256 take = _houseFree() - 89 * CENT;
-        vm.prank(admin);
-        vault.withdrawHouse(admin, take);
-        // A 1 USDT stake at 1.90 locks 90 cents; only 89 are free.
+        uint256 take = _poolFree() - 89 * CENT;
+        vm.prank(allocator);
+        vault.sweepPool(EVENT, take);
+        // A 1 USDT stake at 1.90 locks 90 cents; only 89 of the event's pool are free (the treasury holds more, and
+        // does not count).
         _expectOpenRefused(
             _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0), _entry(), InstantVault.Refusal.HouseShort
         );
-        // 89 cents is enough for a stake whose liability is 89: the house is checked trade by trade.
+        // 89 cents is enough for a stake whose liability is 89: the pool is checked trade by trade.
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 98 * CENT, 191, 0, 0);
-        assertEq(_houseLocked(), 89 * CENT);
-        assertEq(_houseFree(), 0);
+        assertEq(_poolLocked(), 89 * CENT);
+        assertEq(_poolFree(), 0);
         assertTrue(vault.trades(c.id) != bytes32(0));
     }
 
     function test_houseShortRejectsOnlyTheOrderThatDoesNotFit() public {
-        uint256 take = _houseFree() - 100 * CENT;
-        vm.prank(admin);
-        vault.withdrawHouse(admin, take);
+        uint256 take = _poolFree() - 100 * CENT;
+        vm.prank(allocator);
+        vault.sweepPool(EVENT, take);
         InstantVault.Fill[] memory items = new InstantVault.Fill[](2);
         items[0] = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0); // locks 90
         items[1] = _fill(_order(bob, 0, 1 * USDT, 30), bobSessionKey, 190, 0, 0); // 10 left: rejected
         _openExpectRejected(items, _one(_entry()), 1, InstantVault.Refusal.HouseShort);
         assertEq(_openStake(alice), 1 * USDT);
         assertEq(_openStake(bob), 0);
-        assertEq(_houseLocked(), 90 * CENT);
+        assertEq(_poolLocked(), 90 * CENT);
     }
 
     function test_badItemDoesNotStopTheRest() public {
@@ -584,6 +628,70 @@ contract OpenTest is Base {
     function test_revert_badReadingIndex() public {
         InstantVault.Fill memory o = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 1);
         _expectOpenRefused(o, _entry(), InstantVault.Refusal.BadReadingIndex);
+    }
+
+    function test_revert_poolClosed() public {
+        // An event whose pool was never opened.
+        _expectOpenRefused(
+            _fill(_orderFor(OTHER_EVENT, alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0),
+            _readingFor(OTHER_EVENT, MARKET, seq, 600, 0),
+            InstantVault.Refusal.PoolClosed
+        );
+        // An event whose pool was opened and closed again.
+        _openPool(OTHER_EVENT, 10 * USDT);
+        vm.prank(allocator);
+        vault.closePool(OTHER_EVENT);
+        _expectOpenRefused(
+            _fill(_orderFor(OTHER_EVENT, alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0),
+            _readingFor(OTHER_EVENT, MARKET, seq, 600, 0),
+            InstantVault.Refusal.PoolClosed
+        );
+        // The zero event id never has a pool.
+        _expectOpenRefused(
+            _fill(_orderFor(bytes32(0), alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0),
+            _readingFor(bytes32(0), MARKET, seq, 600, 0),
+            InstantVault.Refusal.PoolClosed
+        );
+    }
+
+    function test_revert_readingOfAnotherEvent() public {
+        // Same market id, but signed as a reading of another event: not this trade's reading.
+        _expectOpenRefused(
+            _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0),
+            _readingFor(OTHER_EVENT, MARKET, seq, 600, 0),
+            InstantVault.Refusal.WrongMarket
+        );
+    }
+
+    /// The vault's checks run in a fixed order, shared with the Solana vault: daily loss, then the pool's existence,
+    /// then its room.
+    function test_poolChecksComeAfterDailyLossAndBeforeTheModule() public {
+        // Closed pool and a bad side: the pool is checked before the module is asked.
+        _expectOpenRefused(
+            _fill(_orderFor(OTHER_EVENT, alice, 2, 1 * USDT, 30), aliceSessionKey, 190, 0, 0),
+            _readingFor(OTHER_EVENT, MARKET, seq, 600, 0),
+            InstantVault.Refusal.PoolClosed
+        );
+        // Over the balance and into a closed pool: the balance comes first.
+        _expectOpenRefused(
+            _fill(_orderFor(OTHER_EVENT, alice, 0, 100 * USDT, 30), aliceSessionKey, 190, 0, 0),
+            _readingFor(OTHER_EVENT, MARKET, seq, 600, 0),
+            InstantVault.Refusal.PoolClosed
+        );
+        vm.prank(alice);
+        vault.withdraw(alice, 450 * USDT);
+        _expectOpenRefused(
+            _fill(_orderFor(OTHER_EVENT, alice, 0, 60 * USDT, 30), aliceSessionKey, 190, 0, 0),
+            _readingFor(OTHER_EVENT, MARKET, seq, 600, 0),
+            InstantVault.Refusal.BalanceShort
+        );
+        // An empty open pool and a bad side: room is checked before the module.
+        _openPool(OTHER_EVENT, 0);
+        _expectOpenRefused(
+            _fill(_orderFor(OTHER_EVENT, alice, 2, 1 * USDT, 30), aliceSessionKey, 190, 0, 0),
+            _readingFor(OTHER_EVENT, MARKET, seq, 600, 0),
+            InstantVault.Refusal.HouseShort
+        );
     }
 }
 
@@ -677,35 +785,39 @@ contract SettleTest is Base {
     }
 
     function test_wonPaysNetTimesPriceAndTakesFee() public {
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 100, 1_000);
         _settleOne(c, 1_001);
         // net 990 cents x 1.90 = 1,881 cents back; fee 10 cents; house paid 891.
         assertEq(_balance(alice), 490 * USDT + 1_881 * CENT);
         assertEq(_fees(), 10 * CENT);
-        assertEq(_houseFree(), houseBefore - 891 * CENT);
-        assertEq(_houseLocked(), 0);
+        // The fee waits in the event's pool; it moves to the fee balance when the pool is swept or closed.
+        assertEq(_poolFees(EVENT), 10 * CENT);
+        assertEq(_feeBalance(), 0);
+        assertEq(_poolFree(), houseBefore - 891 * CENT);
+        assertEq(_poolLocked(), 0);
+        assertEq(_poolTrades(EVENT), 0);
         assertEq(_openStake(alice), 0);
         assertEq(vault.trades(c.id), bytes32(uint256(1)));
     }
 
     function test_lostHouseKeepsNetAndFeeSeparate() public {
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 100, 1_000);
         _settleOne(c, 999);
         assertEq(_balance(alice), 490 * USDT);
         assertEq(_fees(), 10 * CENT);
-        assertEq(_houseFree(), houseBefore + 990 * CENT);
-        assertEq(_houseLocked(), 0);
+        assertEq(_poolFree(), houseBefore + 990 * CENT);
+        assertEq(_poolLocked(), 0);
     }
 
     function test_tiedReturnsWholeStakeFeeIncluded() public {
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         Opened memory c = _openOne(alice, aliceSessionKey, 1, 10 * USDT, 190, 100, -500);
         _settleOne(c, -500);
         assertEq(_balance(alice), 500 * USDT);
         assertEq(_fees(), 0);
-        assertEq(_houseFree(), houseBefore);
+        assertEq(_poolFree(), houseBefore);
     }
 
     function test_feeRoundsDownToTheCent() public {
@@ -759,7 +871,7 @@ contract SettleTest is Base {
         assertEq(_balance(alice), 498 * USDT + 376 * CENT);
         assertEq(_balance(bob), 497 * USDT);
         assertEq(_fees(), 2 * CENT);
-        assertEq(_houseLocked(), 0);
+        assertEq(_poolLocked(), 0);
     }
 
     function test_worksWhilePaused() public {
@@ -800,14 +912,14 @@ contract SettleTest is Base {
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
         items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
         uint256 balanceBefore = _balance(c.rec.wallet);
-        uint256 freeBefore = _houseFree();
+        uint256 freeBefore = _poolFree();
         uint256 feesBefore = _fees();
         vm.expectEmit(true, false, false, true, address(vault));
         emit InstantVault.TradeSkipped(c.id, 0, why);
         vm.prank(operator);
         vault.settleTrades(items, _two(p, q));
         assertEq(_balance(c.rec.wallet), balanceBefore);
-        assertEq(_houseFree(), freeBefore);
+        assertEq(_poolFree(), freeBefore);
         assertEq(_fees(), feesBefore);
     }
 
@@ -882,13 +994,55 @@ contract SettleTest is Base {
         vault.settleTrades(items, rs);
     }
 
-    function test_staleAfterExitIsSkipped() public {
+    /// A trade its player's exit handed back is skipped, as before, and its lock (90 cents) goes back to its pool.
+    function test_staleAfterExitIsSkippedAndReleased() public {
+        uint256 freeBefore = _poolFree();
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
         vm.warp(block.timestamp + 6 hours);
         vm.prank(alice);
         vault.exit();
+        assertEq(_poolLocked(), 90 * CENT, "the exit leaves the lock in the pool");
+        assertEq(_poolTrades(EVENT), 1);
+        InstantVault.SettleItem[] memory items = _settleItem(c);
+        InstantVault.SignedReading[] memory rs = _two(_reading(MARKET, seq, 629, 0), _reading(MARKET, seq + 1, 630, 9));
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit InstantVault.StaleReleased(c.id, alice, EVENT, 90 * CENT);
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit InstantVault.TradeSkipped(c.id, 0, InstantVault.Refusal.StaleTrade);
+        vm.prank(operator);
+        vault.settleTrades(items, rs);
+        assertEq(_poolLocked(), 0);
+        assertEq(_poolFree(), freeBefore);
+        assertEq(_poolTrades(EVENT), 0);
+        assertEq(_balance(alice), 0, "nothing more to the player: the exit refunded the stake");
+        assertEq(vault.trades(c.id), bytes32(uint256(1)));
+        // Named again: already final.
         _expectSettleSkipped(
-            c, _reading(MARKET, seq, 629, 0), _reading(MARKET, seq + 1, 630, 9), InstantVault.Refusal.StaleTrade
+            c, _reading(MARKET, seq, 629, 0), _reading(MARKET, seq + 1, 630, 9), InstantVault.Refusal.AlreadyFinal
+        );
+    }
+
+    function test_revert_evidenceOfAnotherEvent() public {
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
+        _expectSettleRefused(
+            c,
+            _readingFor(OTHER_EVENT, MARKET, seq, 629, 0),
+            _reading(MARKET, seq + 1, 630, 9),
+            InstantVault.Refusal.WrongMarket
+        );
+        _expectSettleRefused(
+            c,
+            _reading(MARKET, seq, 629, 0),
+            _readingFor(OTHER_EVENT, MARKET, seq + 1, 630, 9),
+            InstantVault.Refusal.WrongMarket
+        );
+        // A record claiming the other event is not the trade that opened.
+        c.rec.eventId = OTHER_EVENT;
+        _expectSettleRefused(
+            c,
+            _readingFor(OTHER_EVENT, MARKET, seq, 629, 0),
+            _readingFor(OTHER_EVENT, MARKET, seq + 1, 630, 9),
+            InstantVault.Refusal.UnknownTrade
         );
     }
 
@@ -954,19 +1108,19 @@ contract SettleTest is Base {
     /// A settle reading later than the player signed for: module 1 proves the trade cannot be fairly decided, and
     /// the whole stake comes back, fee included, under the reason `late_tick`.
     function test_lateSettleReadingIsAProvenVoid() public {
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 100, 0);
         InstantVault.SignedReading memory p = _reading(MARKET, seq, 629, 0);
         InstantVault.SignedReading memory q = _reading(MARKET, seq + 1, 651, 9);
         InstantVault.SettleItem[] memory items = _settleItem(c);
-        vm.expectEmit(true, true, false, true, address(vault));
-        emit InstantVault.TradeVoided(c.id, alice, "late_tick", 10 * USDT);
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit InstantVault.TradeVoided(c.id, alice, EVENT, "late_tick", 10 * USDT);
         vm.prank(operator);
         vault.settleTrades(items, _two(p, q));
         assertEq(_balance(alice), 500 * USDT);
         assertEq(_fees(), 0);
-        assertEq(_houseFree(), houseBefore);
-        assertEq(_houseLocked(), 0);
+        assertEq(_poolFree(), houseBefore);
+        assertEq(_poolLocked(), 0);
         assertEq(_dayLoss(alice), 0);
         assertEq(vault.trades(c.id), bytes32(uint256(1)));
     }
@@ -989,12 +1143,12 @@ contract VoidTest is Base {
     function _expectVoidSkipped(Opened memory c, InstantVault.Refusal why) internal {
         InstantVault.VoidItem[] memory items = new InstantVault.VoidItem[](1);
         items[0] = InstantVault.VoidItem({id: c.id, trade: c.rec, reason: "match_gone"});
-        uint256 freeBefore = _houseFree();
+        uint256 freeBefore = _poolFree();
         vm.expectEmit(true, false, false, true, address(vault));
         emit InstantVault.TradeSkipped(c.id, 0, why);
         vm.prank(operator);
         vault.voidTrades(items);
-        assertEq(_houseFree(), freeBefore);
+        assertEq(_poolFree(), freeBefore);
     }
 
     function _expectVoidRefused(Opened memory c, bytes32 reason, InstantVault.Refusal why) internal {
@@ -1006,13 +1160,13 @@ contract VoidTest is Base {
     }
 
     function test_voidRefundsWholeStakeAndReleasesHouse() public {
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 100, 0);
         _void(c, "late_tick");
         assertEq(_balance(alice), 500 * USDT);
         assertEq(_fees(), 0);
-        assertEq(_houseFree(), houseBefore);
-        assertEq(_houseLocked(), 0);
+        assertEq(_poolFree(), houseBefore);
+        assertEq(_poolLocked(), 0);
         assertEq(vault.trades(c.id), bytes32(uint256(1)));
     }
 
@@ -1022,8 +1176,8 @@ contract VoidTest is Base {
             [bytes32("match_gone"), "pit_after", "gaps_unsettled", "not_together", "cancelled", "a_future_game_reason"];
         for (uint256 k; k < reasons.length; ++k) {
             Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
-            vm.expectEmit(true, true, false, true, address(vault));
-            emit InstantVault.TradeVoided(c.id, alice, reasons[k], 1 * USDT);
+            vm.expectEmit(true, true, true, true, address(vault));
+            emit InstantVault.TradeVoided(c.id, alice, EVENT, reasons[k], 1 * USDT);
             _void(c, reasons[k]);
         }
     }
@@ -1057,12 +1211,25 @@ contract VoidTest is Base {
         assertEq(_balance(alice), balanceBefore);
     }
 
-    function test_staleAfterExitIsSkipped() public {
+    function test_staleAfterExitIsSkippedAndReleased() public {
+        uint256 freeBefore = _poolFree();
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
         vm.warp(block.timestamp + 6 hours);
         vm.prank(alice);
         vault.exit();
-        _expectVoidSkipped(c, InstantVault.Refusal.StaleTrade);
+        InstantVault.VoidItem[] memory items = new InstantVault.VoidItem[](1);
+        items[0] = InstantVault.VoidItem({id: c.id, trade: c.rec, reason: "match_gone"});
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit InstantVault.StaleReleased(c.id, alice, EVENT, 90 * CENT);
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit InstantVault.TradeSkipped(c.id, 0, InstantVault.Refusal.StaleTrade);
+        vm.prank(operator);
+        vault.voidTrades(items);
+        assertEq(_poolFree(), freeBefore);
+        assertEq(_poolLocked(), 0);
+        assertEq(_poolTrades(EVENT), 0);
+        assertEq(_balance(alice), 0);
+        _expectVoidSkipped(c, InstantVault.Refusal.AlreadyFinal);
     }
 }
 
@@ -1148,7 +1315,7 @@ contract ExitTest is Base {
     }
 
     function test_afterSilenceRefundsOpenStakesAndSendsAll() public {
-        uint256 houseBefore = _houseFree();
+        uint256 houseBefore = _poolFree();
         _openOne(alice, aliceSessionKey, 0, 30 * USDT, 190, 100, 0);
         vm.warp(block.timestamp + 6 hours);
         uint256 before = usdt.balanceOf(alice);
@@ -1157,10 +1324,49 @@ contract ExitTest is Base {
         assertEq(usdt.balanceOf(alice), before + 100 * USDT);
         assertEq(_balance(alice), 0);
         assertEq(_openStake(alice), 0);
-        assertEq(_houseLocked(), 0);
-        assertEq(_houseFree(), houseBefore);
-        (,,, uint32 epoch,,,) = vault.players(alice);
+        (,, uint48 liab, uint32 epoch,,,) = vault.players(alice);
+        assertEq(liab, 0);
         assertEq(epoch, 1);
+        // The handed-back trade keeps its lock (fee 30, net 2,970, liability 2,673 cents) in its pool until released.
+        assertEq(_poolLocked(), 2_673 * CENT);
+        assertEq(_poolFree(), houseBefore - 2_673 * CENT);
+        assertEq(_poolTrades(EVENT), 1);
+    }
+
+    /// Anyone can return a handed-back trade's lock to its pool; the player is not paid twice.
+    function test_releaseStaleByAnyone() public {
+        uint256 houseBefore = _poolFree();
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 30 * USDT, 190, 100, 0);
+        vm.warp(block.timestamp + 6 hours);
+        vm.prank(alice);
+        vault.exit();
+        uint256 aliceTokens = usdt.balanceOf(alice);
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit InstantVault.StaleReleased(c.id, alice, EVENT, 2_673 * CENT);
+        vm.prank(makeAddr("anyone"));
+        vault.releaseStale(_ref(c));
+        assertEq(_poolLocked(), 0);
+        assertEq(_poolFree(), houseBefore);
+        assertEq(_poolTrades(EVENT), 0);
+        assertEq(usdt.balanceOf(alice), aliceTokens);
+        assertEq(vault.trades(c.id), bytes32(uint256(1)));
+        // Again: already final, skipped.
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit InstantVault.TradeSkipped(c.id, 0, InstantVault.Refusal.AlreadyFinal);
+        vault.releaseStale(_ref(c));
+    }
+
+    function test_revert_releaseStaleOfALiveOrUnknownTrade() public {
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 30 * USDT, 190, 100, 0);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.NotStale.selector, 0));
+        vault.releaseStale(_ref(c));
+        vm.warp(block.timestamp + 6 hours);
+        vm.prank(alice);
+        vault.exit();
+        // A record that does not match: a smaller stake would release less than was locked.
+        c.rec.stakeUnits -= 1;
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.NotStale.selector, 0));
+        vault.releaseStale(_ref(c));
     }
 
     function test_anyOperatorActionResetsSilence() public {
@@ -1232,15 +1438,17 @@ contract RevokeTest is Base {
 
 contract AdminTest is Base {
     function test_fundAndWithdrawHouse() public {
-        uint256 free = _houseFree();
+        uint256 t = _treasury();
+        uint256 pool = _poolFree();
         vm.prank(admin);
         vault.fundHouse(5 * USDT);
-        assertEq(_houseFree(), free + 5 * USDT);
-        address treasury = makeAddr("treasury");
+        assertEq(_treasury(), t + 5 * USDT);
+        address sink = makeAddr("sink");
         vm.prank(admin);
-        vault.withdrawHouse(treasury, 7 * USDT);
-        assertEq(usdt.balanceOf(treasury), 7 * USDT);
-        assertEq(_houseFree(), free - 2 * USDT);
+        vault.withdrawHouse(sink, 7 * USDT);
+        assertEq(usdt.balanceOf(sink), 7 * USDT);
+        assertEq(_treasury(), t - 2 * USDT);
+        assertEq(_poolFree(), pool, "the treasury's moves never touch a pool");
     }
 
     function test_revert_fundHouse() public {
@@ -1260,17 +1468,24 @@ contract AdminTest is Base {
         vault.withdrawHouse(address(0), 1);
     }
 
-    function test_revert_withdrawHouseCannotTouchLocked() public {
+    /// The admin withdraws treasury money only: never a pool's, free or locked.
+    function test_revert_withdrawHouseCannotTouchPools() public {
         _authoriseDefaults();
         _deposit(alice, aliceSession, 100 * USDT);
         _openOne(alice, aliceSessionKey, 0, 100 * USDT, 190, 0, 0);
-        uint256 free = _houseFree();
+        uint256 t = _treasury();
+        uint256 free = _poolFree();
         vm.prank(admin);
         vm.expectRevert(InstantVault.InsufficientHouse.selector);
-        vault.withdrawHouse(admin, free + 1);
+        vault.withdrawHouse(admin, t + 1);
         vm.prank(admin);
-        vault.withdrawHouse(admin, free);
-        assertEq(_houseLocked(), 90 * USDT);
+        vault.withdrawHouse(admin, t);
+        assertEq(_treasury(), 0);
+        assertEq(_poolLocked(), 90 * USDT);
+        assertEq(_poolFree(), free);
+        vm.prank(admin);
+        vm.expectRevert(InstantVault.InsufficientHouse.selector);
+        vault.withdrawHouse(admin, 1);
     }
 
     function test_setFeeBps() public {
@@ -1367,6 +1582,11 @@ contract FeesTest is Base {
     function test_anyoneSweepsWholeBalanceToRecipient() public {
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 50 * USDT, 190, 100, 0);
         _settleOne(c, -1);
+        // The fee sits in the event's pool until the allocator sweeps or closes it: nothing to pay before.
+        vault.withdrawFees();
+        assertEq(usdt.balanceOf(feeRecipient), 0);
+        _sweepFees(EVENT);
+        assertEq(_feeBalance(), 50 * CENT);
         vm.prank(guardian);
         vault.pause();
         vm.prank(makeAddr("anyone"));
@@ -1383,6 +1603,7 @@ contract FeesTest is Base {
     function test_revert_transferFails() public {
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 50 * USDT, 190, 100, 0);
         _settleOne(c, -1);
+        _sweepFees(EVENT);
         usdt.setReturnFalse(true);
         vm.expectRevert(InstantVault.TransferFailed.selector);
         vault.withdrawFees();

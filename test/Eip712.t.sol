@@ -26,6 +26,7 @@ contract Eip712Test is Test {
                 operator: address(0x0BE8A7),
                 oracle: ANVIL0,
                 guardian: address(0x6A8D),
+                allocator: address(0xA110C),
                 feeRecipient: address(0xFEE),
                 unit: 1e16,
                 feeLimitBps: 500,
@@ -42,6 +43,7 @@ contract Eip712Test is Test {
 
     address constant VAULT = 0xF62849F9A0B5Bf2913b396098F7c7019b51A820a;
     bytes32 constant MARKET_ID = 0x5aa1b6b3d1c4a1d1c37e2b0f1a7e4b9c2d5e8f0a1b2c3d4e5f60718293a4b5c6;
+    bytes32 constant EVENT_ID = bytes32(uint256(12_058));
 
     function _recover(bytes32 digest, bytes memory sig) internal pure returns (address) {
         bytes32 r;
@@ -70,7 +72,7 @@ contract Eip712Test is Test {
             nonce: 7
         });
         bytes memory sig =
-            hex"05f9138ae8788b3fedccf2b2012af342ae87e2a98578b0926707551e741a0d7a22032c5a977953ec50035a5a50326362b3651ca4af561eb434b893b8908032a11c";
+            hex"32e339bf8c58c5b263b4becad3e92f16aac1aa28daf9676c16833625c241d26d3b41d1f82d458a03be3aae7cbbd5d9e32e5bcf0c8a53eccffd26a988408fd3601c";
         assertEq(_recover(vault.hashPermission(p), sig), ANVIL0);
         // And the vault itself accepts it as the wallet's own (ECDSA) signature.
         vm.warp(1_795_000_000);
@@ -82,6 +84,7 @@ contract Eip712Test is Test {
         InstantVault.Order memory o = InstantVault.Order({
             wallet: 0x1111111111111111111111111111111111111111,
             module: 1,
+            eventId: EVENT_ID,
             marketId: MARKET_ID,
             side: 1,
             stake: 2.5e18,
@@ -92,15 +95,33 @@ contract Eip712Test is Test {
             deadline: 1_795_000_060
         });
         bytes memory sig =
-            hex"d19fa08e40db048f3c1cf808e92df01724204ac319da4de634e00163df4eb92f59c16e86f4b2c1b77eb7044649bc1c63b0d1ff3f2d2129fa8f2cc19eae1e0b9c1b";
+            hex"2aa6994c99edaba5b8fc6b4cadd1cc669a7af74bb0434377cc6d5783452870974051613b86bb9467c829ed79adb8a4989aa2e6ad659fd7748abfdf9c83b2672b1b";
         assertEq(_recover(vault.hashOrder(o), sig), ANVIL0);
     }
 
+    /// The oracle signs an `EventReading`: the event id and the module-facing `Reading` as a nested struct.
     function test_readingMatchesCast() public view {
         Reading memory r =
             Reading({marketId: MARKET_ID, seq: 48_212, clock: -17, line: bytes32(uint256(int256(int64(-12_345))))});
         bytes memory sig =
-            hex"dd81b8e86f47fbcc30d5cf2a50218c160a72bc1f1a371be8b2f72a842a6ebbbd4da09b4b993729aa2dbc69cae490b3e0e04a551e13f4541c9b028acb77b9b3791c";
-        assertEq(_recover(vault.hashReading(r), sig), ANVIL0);
+            hex"7b17ab0fcb00ff680945337c00c9cbfa3719bee90eefc2413867beffef7e8eea25376a241bcbc895dbd41ba80894c64cf1522a72f8cb3d4a7ca0df6cf0c86ccb1c";
+        assertEq(_recover(vault.hashReading(EVENT_ID, r), sig), ANVIL0);
+        // The same reading of another event is another digest.
+        assertTrue(_recover(vault.hashReading(bytes32(uint256(12_059)), r), sig) != ANVIL0);
+    }
+
+    /// v1's domain is InstantVault version "1": a launch-vault ("3") signature can never verify here, and the
+    /// verifying contract makes every deployment's domain its own anyway.
+    function test_domainIsVersionOne() public view {
+        bytes32 expected = keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256("InstantVault"),
+                keccak256("1"),
+                uint256(97),
+                address(vault)
+            )
+        );
+        assertEq(vault.domainSeparator(), expected);
     }
 }
