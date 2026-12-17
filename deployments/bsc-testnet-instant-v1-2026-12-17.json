@@ -3,7 +3,7 @@
   "chainId": 97,
   "version": "InstantVault v1, one pool per event (EIP-712 domain InstantVault version 1), with the wallet delay, graded results (D1) and fee-proportional refunds, and a new module 1 and module 2",
   "deployedAt": "2026-12-17T02:52:38Z",
-  "sourceCommit": "working tree on 9a4bf3d, not yet committed (the wallet delay, D1 and fee-proportional refunds); pin the commit here once it is",
+  "sourceCommit": "bb347b6 (the source, scripts and tests as deployed; src/ unchanged from the working tree the deploy compiled, whose creation code matched the chain)",
   "compiler": "solc 0.8.28, via_ir, optimizer 800 runs, evm cancun",
   "deployedWith": "script/deploy-testnet.sh (PublicNode RPC), then script/testnet-setup.sh",
   "deployer": "0x599db79A2f192A14bfef857462025014305AB33c",

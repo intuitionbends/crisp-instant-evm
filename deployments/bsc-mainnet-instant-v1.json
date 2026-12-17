@@ -3,7 +3,7 @@
   "chainId": 56,
   "version": "InstantVault v1, one pool per event (EIP-712 domain InstantVault version 1), with the wallet delay, graded results (D1) and fee-proportional refunds; module 1 (UpDownModule) and module 2 (TimedUpDownModule)",
   "deployedAt": "2026-12-17T04:41:26Z",
-  "sourceCommit": "working tree on 9a4bf3d, not yet committed (the same source as the testnet vault deployed the same day, deployments/bsc-testnet-instant-v1-2026-12-17.json); pin the commit here once it is",
+  "sourceCommit": "bb347b6 (the source, scripts and tests as deployed; src/ unchanged from the working tree the deploy compiled, whose creation code matched the chain)",
   "compiler": "solc 0.8.28 (v0.8.28+commit.7893614a), via_ir, optimizer 800 runs, evm cancun",
   "deployedWith": "script/deploy-mainnet.sh by the owner, from the mainnet deployer keystore; total 7,362,258 gas at 0.05 gwei (0.000368 BNB)",
   "gates": "No independent audit (owner, 17 December 2026: deploy on these checks). Passed the same day: test/fork/run.sh (21 of 21, a real Kernel 0.3.1 account on a copy of BSC mainnet), Slither 0.11.6 (no high-impact findings; every finding intended), forge test (323 of 323), and the venue end to end on BSC testnet (50 of 50)",
