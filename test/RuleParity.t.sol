@@ -71,7 +71,7 @@ contract RuleParityTest is Base {
         uint256 balanceBefore = _balance(alice);
         Opened memory o = _openOne(alice, aliceSessionKey, c.side, stake * CENT, 190, 0, c.entry);
         _settleOne(o, c.settle);
-        uint256 back = vault.returned(c.want, stake, 190);
+        uint256 back = _back(c.want, stake, 190);
         assertEq(_balance(alice), balanceBefore - stake * CENT + back * CENT);
     }
 
@@ -79,8 +79,8 @@ contract RuleParityTest is Base {
     function test_payoutRoundsDownAndNeverMints() public view {
         assertEq(vault.payout(100, 190), 190);
         assertEq(vault.payout(15, 190), 28); // 28.5 rounds down
-        assertEq(vault.returned(Outcome.Tied, 15, 190), 15);
-        assertEq(vault.returned(Outcome.Lost, 15, 190), 0);
+        assertEq(_back(Outcome.Tied, 15, 190), 15);
+        assertEq(_back(Outcome.Lost, 15, 190), 0);
         for (uint256 stake = 1; stake < 2000; ++stake) {
             assertLe(vault.payout(stake, 190), stake * 19 / 10);
             assertLt(vault.liability(stake, 190), stake);

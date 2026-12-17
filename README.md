@@ -18,7 +18,7 @@ The Solana vault (`crisp-instant-solana`) makes the same change to the same spec
 
 ```bash
 forge build
-forge test                                         # everything, 282 tests
+forge test                                         # everything, 323 tests
 forge test --match-contract Gas --isolate -vv      # the gas figures below
 ./test/fork/run.sh                                 # a real Kernel account on a local copy of BSC mainnet
 ./script/testnet-e2e.sh rehearse                   # the testnet end to end, on a local fork, with anvil's keys
@@ -52,8 +52,9 @@ need six hours of operator silence on these settings, so they were left to the u
 **BSC mainnet (chain 56), the launch vault**, deployed 2026-12-06 from `84c7441` (EIP-712 version `3`), with a Safe as
 admin: InstantVault [`0x032133F278A04203935358f1C810190BB9Cb19Da`](https://bscscan.com/address/0x032133F278A04203935358f1C810190BB9Cb19Da#code)
 and UpDownModule (module 1) [`0x7c13573ADEef58Db7330981B811aF05644E25920`](https://bscscan.com/address/0x7c13573ADEef58Db7330981B811aF05644E25920#code),
-both verified on BscScan. v1 reuses that module 1 on mainnet too: its code hash
-(`0xf1c80d2a…f639cba9`, caps 20 s and 3 readings) is pinned in the deploy script, and is the same on testnet.
+both verified on BscScan. The launch vault is empty and retires (owner, 16 December 2026). v1 does not reuse its
+module 1: v1's module interface changed (graded results, witness bytes, the trade's id and key), so the deploy script
+deploys new modules.
 
 **BSC testnet (chain 97), the launch build** (EIP-712 version `3`), deployed 2026-12-05 16:50 UTC from `84c7441`, on
 the same test USDT. Its house pool holds 1,000 tUSDT and its fee ceiling is 1%. Record:
@@ -98,7 +99,7 @@ Four balances in one token, kept apart:
 
 | Balance | Where | Moves by |
 |---|---|---|
-| A player's balance | `players[w].balance` (free) and `openStakeUnits` (staked in open trades) | `deposit` in; `withdraw` and `exit` out, to the player's own wallet only. One balance per player, shared across every event |
+| A player's balance | `players[w].balance` (free) and `openStakeUnits` (staked in open trades) | `deposit` in; `withdraw` and `exit` out, to the player's own wallet only (the wallet's own `withdraw` after the wallet delay: see [The wallet delay](#the-wallet-delay)). One balance per player, shared across every event |
 | The treasury | `treasury` | `fundHouse` and `withdrawHouse` (admin); the allocator moves it to and from pools |
 | One pool per event | `pools[eventId]`: `freeUnits`, `lockedUnits`, `feeUnits`, `openTrades`, `open` (in units) | The allocator opens, tops up, sweeps and closes it, from and to the treasury only; every open trade of the event locks its liability there; wins are paid from it, losses kept in it |
 | Accrued fees | `state.fees` (the fee balance) | Fees accrue in each trade's pool, and move here when the pool is swept or closed; `withdrawFees()` pays all of it to `feeRecipient` |
@@ -115,11 +116,32 @@ down to a whole coin", with one coin as one cent.
 `liability = payout(stake − fee) − (stake − fee)` from its free money. Together they cover the full payout plus the
 fee, so a win can always be paid. When it settles:
 
-| Result | Player gets | Its event's pool | Fees (in the pool) |
+A trade's module decides it with two shares, each in parts per million: the part of the stake refunded (with the same
+part of its fee), and the share of the rest's maximum payout that is paid. The vault does the arithmetic
+(`settled`), in whole units, each step rounded down, the rounding staying in the pool:
+
+```
+fee     = feeOf(stake, feeBps)              net     = stake − fee
+pay     = net × price / 100                 (the most it can pay; the pool locked pay − net at open)
+netBack = net × refundPpm / 1,000,000       feeBack = fee × refundPpm / 1,000,000
+won     = (net − netBack) × price / 100 × sharePpm / 1,000,000
+back    = netBack + feeBack + won           to the player
+feeKept = fee − feeBack                     to the pool's fees
+gain    = pay − netBack − won               to the pool's free money (its lock back and the rest)
+```
+
+`back + feeKept + gain` always equals the stake plus the lock, and `gain` is never negative. No step uses anything but
+integers; the engine and the operator restate it exactly, never in floating point.
+
+| Decision (refunded, paid) | Player gets | Its event's pool | Fees (in the pool) |
 |---|---|---|---|
-| Won | `(stake − fee) × price`, rounded down | pays its liability | `+ fee` |
-| Lost | nothing | gets back its liability and keeps `stake − fee` | `+ fee` |
-| Tied, or void | the whole stake, fee included | liability released | nothing |
+| Won (0, all) | `(stake − fee) × price`, rounded down | pays its liability | `+ fee` |
+| Lost (0, none) | nothing | gets back its liability and keeps `stake − fee` | `+ fee` |
+| A tie, a reading too late, any void the module proves (all, none) | the whole stake, fee included | liability released | nothing |
+| A half-loss (half, none) | half the stake after fee and half the fee | keeps the other half, liability released | `+` half the fee |
+| A half-win (half, all) | half back with half the fee, and the other half's payout | pays the rest | `+` half the fee |
+| Any other mix | as the formula | as the formula | `+ feeKept` |
+| Voided by the operator (`voidTrades`) | the whole stake, fee included | liability released | nothing |
 
 ## Pools per event
 
@@ -168,13 +190,14 @@ nothing extra. A pool with unreleased trades cannot close until they are release
 |---|---|---|
 | `authorise(Permission, sig)` | operator | Signed by the wallet: ERC-1271 if it has code (Kernel), else plain ECDSA. Not expired. Nonce greater than the last one for that session key, so an old permission cannot be replayed. Works while paused |
 | `deposit(wallet, sessionKey, amount)` | operator | Not paused. The session key's permission is live. Balance + open stakes + amount ≤ its balance cap. Pulls from the wallet |
-| `openTrades(fills, readings)` | operator | Not paused. Every reading signed by the oracle for its event. Per order: deadline, stake a whole unit; not filled before; order signed by a live session key of the wallet; stake ≤ per-trade maximum; price ≥ the signed minimum and within 1.01 to `maxPriceX100`; fee ≤ the ceiling and ≤ the signed maximum; balance covers the stake; daily loss limit; **the order's event has an open pool, and its free money covers the liability**; the order's module is registered, open and unchanged; its entry readings are of the order's event and market; then the module accepts the side, the terms and the entry readings (for module 1: side 0 or 1, duration > 0, lateness and entry lag within the module's caps, one entry reading within the entry lag after the quoted one). An order that fails any check is rejected on its own (`OrderRejected`, with the module's code if it refused) and the rest open |
-| `settleTrades(items, readings)` | operator | Every reading signed by the oracle. Per trade: the record matches the stored hash and the player's epoch; the evidence readings are of the trade's event and market; the trade's module decides it (for module 1: the first reading at or after the settle time, see below; a void with reason `late_tick` if that reading is later than the signed lateness). Money moves in the trade's own pool. Works while paused |
+| `openTrades(fills, readings)` | operator | Not paused. Every reading signed by the oracle for its event. Per order: deadline, stake a whole unit; not filled before; the operator's witness at most `MAX_WITNESS_BYTES`; order signed by a live session key of the wallet; stake ≤ per-trade maximum; price ≥ the signed minimum and within 1.01 to the order's module's own ceiling; fee ≤ the ceiling and ≤ the signed maximum; balance covers the stake; daily loss limit; **the order's event has an open pool, and its free money covers the liability**; the order's module is registered, open and unchanged; its entry readings are of the order's event and market; then the module accepts the side, the terms and the entry readings (for module 1: side 0 or 1, duration > 0, lateness and entry lag within the module's caps, one entry reading within the entry lag after the quoted one). An order that fails any check is rejected on its own (`OrderRejected`, with the module's code if it refused) and the rest open |
+| `settleTrades(items, readings)` | operator | Every reading signed by the oracle. Per trade: the record matches the stored hash and the player's epoch; the evidence readings are of the trade's event and market; the witness at most `MAX_WITNESS_BYTES`; the trade's module decides it, paid a share of the maximum or refunded (for module 1: the first reading at or after the settle time, see below; a win pays the whole share, a loss none, a tie and a reading later than the signed lateness are refunds, `tie` and `late_tick`). Money moves in the trade's own pool. Works while paused |
 | `voidTrades(items)` | operator | A non-zero `bytes32` reason (the engine's void reason); the record matches and is current. Refund only; the lock goes back to the trade's pool. Works while paused |
-| `withdraw(wallet, amount)` | operator or the wallet | Free balance only (never open stake), sent to `wallet`. `type(uint256).max` means all. Works while paused |
-| `exit()` | the wallet | The operator has been silent for `silenceSeconds`, **or** the caller's newest open trade is that old. Hands back every open trade (stake returned) and sends the whole balance to the caller; the trades' locks stay in their pools until released. Works while paused |
+| `withdraw(wallet, amount)` | operator or the wallet | Free balance only (never open stake), sent to `wallet`. `type(uint256).max` means all. The operator's is immediate. The wallet's own needs a `requestWithdrawal` that has waited `walletDelaySeconds`, and uses it up (one request, one withdrawal); amount 0 takes the request back at any time. Works while paused |
+| `requestWithdrawal()` | the wallet | Starts the wallet delay: the wallet's own `withdraw` opens `walletDelaySeconds` from now. Moves and sets aside nothing. A new request starts the wait again; nothing the operator does sets, clears or delays it. Works while paused |
+| `exit()` | the wallet | The operator has been silent for `silenceSeconds`, **or** the caller's newest open trade is that old. Hands back every open trade (stake returned) and sends the whole balance to the caller; the trades' locks stay in their pools until released. Clears a withdrawal request. Works while paused |
 | `releaseStale(trades)` | anyone | Returns the locks of trades an exit handed back to their own pools. Already-final ones are skipped; a live trade or a wrong record reverts `NotStale(index)`. Works while paused |
-| `revoke(sessionKey)` | the wallet | Removes one of its own session keys. Trades already open stand |
+| `revoke(sessionKey)` | the wallet | Ends one of its own session keys' permission `walletDelaySeconds` from now (or when it was due to end, if sooner; never later). Trades already open stand |
 | `fundHouse(amount)` | admin | Pulls from the admin into the treasury |
 | `withdrawHouse(to, amount)` | admin | Treasury money only: never a pool's, a player's or the fees |
 | `openPool`, `fundPool`, `sweepPool`, `closePool` | allocator | See [Pools per event](#pools-per-event). Work while paused |
@@ -187,7 +210,7 @@ nothing extra. A pool with unreleased trades cannot close until they are release
 | `proposeKey(role, key)` | admin | Proposes a new operator, oracle, guardian or allocator key. Not zero; the operator, oracle and allocator must be three different keys. Announced with `KeyChangeProposed` and the earliest time it can take effect (`keyChangeDelay` from now). A new proposal for the role restarts the delay |
 | `executeKey(role)` | admin | Puts the proposed key in place once the delay has passed (rechecks that the operator, oracle and allocator differ) |
 | `cancelKey(role)` | admin | Withdraws a proposal before it takes effect |
-| `proposeModule(id, impl)` | admin | An id never used before, a contract with code. Its code hash is pinned. Announced with `ModuleProposed` and the earliest time it can be added (`keyChangeDelay` from now) |
+| `proposeModule(id, impl, maxPriceX100)` | admin | An id never used before, a contract with code, a price ceiling of at least 1.01. Its code hash and ceiling are pinned. Announced with `ModuleProposed` and the earliest time it can be added (`keyChangeDelay` from now) |
 | `addModule(id)`, `cancelModule(id)` | admin | Adds it once the delay has passed (rechecks the code hash), or withdraws the proposal |
 | `closeModule(id)` | admin or guardian | Stops the module opening new trades at once. Its open trades still settle, void and exit |
 | `reopenModule(id)` | admin | Reopens a closed module at once, like `unpause` (its code is checked again). The guardian can close but never reopen |
@@ -204,18 +227,78 @@ batch with `BadReading(index)`.
 The money rules are public pure functions on the vault (`payout`, `returned`, `liability`, `feeOf`), and module 1's
 rule is `UpDownModule.outcome`. Settlement uses them, so the parity tests check the code that moves money.
 
+## The wallet delay
+
+**Why.** Every order the vault fills was accepted by the operator first, and lands a moment later (a batch, then a
+block). The operator books it on the balance it knows. Before this change a wallet held two levers that could make that
+open fail after it was accepted: `withdraw` (the open is refused `BalanceShort`) and `revoke` (`NoPermission`). A
+wallet that held its own key, a builder's user, could pull either one once the first second after its entry had gone
+against it: the open was refused and the operator returned the stake. That is a free cancel of every trade that looks
+like losing. On BTC 15-second trades, knowing the next second wins about 60% of the time.
+
+**The change** (16 December 2026, before v1's first mainnet deploy). Both levers wait `walletDelaySeconds`, a
+constructor setting (10 minutes in the deploy script):
+
+- `requestWithdrawal()` starts the wait. It moves nothing and sets nothing aside, so every order already accepted
+  still lands. Once the wait is over, the wallet's own `withdraw` opens, once. Amount 0 takes the request back.
+- `revoke(key)` ends the key's permission `walletDelaySeconds` from now instead of at once.
+- The operator's `withdraw` stays immediate, and goes to the wallet and nowhere else. So does `exit` after operator
+  silence, the way out that needs no operator.
+
+**What it leaves to the operator** (each pinned by a `test_residual_` test in `test/audit/Audit.t.sol`):
+
+1. **A matured request is an instant withdrawal again.** The operator accepts no order from a wallet while it has a
+   request: from the `WithdrawalRequested` event until it is used (`Withdrawn` by the wallet) or taken back
+   (`WithdrawalRequested` with 0). After a restart, and once a minute, it reads each wallet's `withdrawableAt` from chain. The
+   delay must be above the longest an accepted order may wait to land (the order lifetime the operator accepts, 120 s
+   on BSC today); what is left of it is how late the operator may learn of a request, and it refuses vault orders when
+   it has heard nothing that recent.
+2. **Exit after operator silence.** `exit` opens after `silenceSeconds` with no operator call and empties the balance
+   at once. The operator calls well inside that even when idle (an empty `voidTrades` changes nothing else), and
+   accepts no order while its last call is near `silenceSeconds` old, or from a wallet whose newest open trade is.
+3. **A newer permission replaces the old one at once.** One with smaller limits or an earlier end makes an accepted
+   order fail. The wallet signs it, but only the operator lands it: the operator holds a new permission back until the
+   wallet's accepted orders have landed.
+
+The operator also stops taking a key's orders as soon as it sees `Revoked`: only the operator submits orders, so a
+stolen session key is dead from then, whatever the delay.
+
+**Cost.** `withdrawableAt` sits in the second slot of `Player`, which an open already reads, so opens and settles cost
+what they did. The vault's code grew by 544 bytes (23,572 at 800 runs, 1,004 under the limit).
+
 ## Rule modules
 
 A module is a contract with two view functions, called with `staticcall` and at most `moduleGasLimit` gas:
 
-- `open(marketId, side, terms, entryReadings)` returns the state to keep for the trade, or a refusal code.
-- `decide(marketId, side, state, evidenceReadings)` returns Won, Lost, Tied or Void (with a `bytes32` reason), or a
+- `open(marketId, side, terms, priceX100, entryReadings, witness)` returns the state to keep for the trade, or a
   refusal code.
+- `decide(tradeId, sessionKey, marketId, side, state, priceX100, evidenceReadings, witness)` returns the part of the
+  stake refunded with its fee (`refundPpm`), the share of the rest's maximum payout paid (`sharePpm`), a `bytes32`
+  reason (which a refund must have), or a non-zero refusal code (this evidence does not decide it).
+
+**The vault is the core; a module is a market rule** (VAULT-DESIGN-PROPOSAL.md, decided 16 December 2026). The vault
+keeps the money and the price: it computes the maximum payout, locks it in the trade's event pool at open, and pays a
+module's share of it, so a module never sees an amount and can never pay more than was locked. A module owns its market's
+rule: what a side and the terms mean, when a trade enters and how that is proven, how it is decided, and its own caps.
+
+- **Graded results and fee-proportional refunds.** A decision is two shares, so a payout that grows with the line, a
+  half-win, a half-loss or a dead heat is exact, and a refunded part takes back the same part of its fee. A module is
+  given the price, read-only, to work such shares out.
+- **Witness bytes.** The operator may hand a module up to `MAX_WITNESS_BYTES` of extra data at open and at settle, as
+  the module's terms say: a module can keep its state as a commitment and receive the data back, so it is not limited
+  to 32 bytes.
+- **A price ceiling per module**, pinned at registration with the module.
+- **The cash-out door.** `decide` is given the trade's id and the session key that signed its order, so a later module
+  can check a close the player signed with that key, carried in the witness. Nothing uses it yet; it costs no new vault.
+- **Opinions kept:** house against player only; modules hold no storage; one token, one fee rule, one pool per event;
+  a trade reads only its own market (a market built from two others is the oracle's to publish); no trade longer than
+  `silenceSeconds`.
 
 The vault keeps the money, players, pools, limits, signatures and the registry. A new market type is a new module,
 added by the admin after `keyChangeDelay`, and applies only to orders that name its id. Module ids are never
 reused. The design and its reasoning are in [RULE-MODULES.md](RULE-MODULES.md). Pools changed nothing for modules:
-they never see the event id, and module 1 is reused as deployed.
+they never see the event id. The graded results of 16 December 2026 changed the interface, so every module is
+rebuilt for v1.
 
 ## Signed messages
 
@@ -297,12 +380,14 @@ values shown.
 | `unit`: the rounding unit for stake, fee, payout and pool books | constructor | `1e16` (one cent) | The plan's "cents". With a smaller unit, open stakes per player cap at 2^48 units and a pool's books at 2^64 units |
 | `silenceSeconds`: operator silence before `exit` | constructor | 6 hours | Also how old a player's newest open trade must be to exit while the operator is otherwise active |
 | `dayOffsetSeconds`: day boundary for the daily loss limit | constructor | 28,800 (midnight UTC+8) | 0 is midnight UTC. The engine's PnL day is Asia/Kuala_Lumpur |
-| `maxPriceX100`: price ceiling | constructor | 500 | The deploy script uses 1000 (10.00x). The engine quotes up to 8.50x on Dota and 7.91x on F1 |
+| Price ceiling, per module (was the vault-wide `maxPriceX100`) | each module, at registration | 500 | The deploy script gives modules 1 and 2 10.00x each. The engine quotes up to 8.50x on Dota and 7.91x on F1. A market needing more arrives as a module with its own. At most 655.35x (`uint16`) |
+| `MAX_WITNESS_BYTES` | constant | 1,024 | The most extra data the operator may hand a module for one trade |
 | `moduleGasLimit`: gas each module call gets | constructor | 200,000 | Module 1 uses about 2,300. At least 50,000. Fixed at deploy. A batch's gas limit must leave this much at each module call, so size batch gas from an estimate, not from gas used |
 | Initial modules | constructor | the launch UpDownModule reused as id 1 (`UPDOWN_MODULE`); tests use `UpDownModule(120, 10)` | Registered at deploy without the delay; later ones go through `proposeModule` |
 | Module 1 caps: `maxLateCap`, `maxEntryLagCap` | `UpDownModule` constructor | 20 s, 3 readings (deployed) | The most a signed `maxLate` and `entryLag` may say. The signer still sets each game's own value |
 | Per-trade timing: duration, `maxLate`, `entryLag` | signed in each order's terms | 30 s, 20 s, 3 | Set by the engine per game, signed by the session key |
 | `keyChangeDelay`: wait before a new operator, oracle, guardian or allocator key takes effect | constructor | 24 hours | **Chosen: 24 hours.** Must be above 0 and is fixed at deploy |
+| `walletDelaySeconds`: how long a wallet's own `withdraw` waits after its request, and a `revoke` before the key stops | constructor | 10 minutes | **Suggested: 10 minutes.** Must be above 0 and above the longest an accepted order may wait to land plus how late the operator may learn of a request. Fixed at deploy. The operator's own withdrawal stays immediate |
 | `admin`, `operator`, `oracle`, `guardian`, `allocator`, `feeRecipient` | constructor | test addresses | The operator, the oracle and the allocator must be three different keys. Operator, oracle, guardian and allocator change by `proposeKey` after the delay; the admin by its two-step handover; the fee recipient by `setFeeRecipient`. The allocator is meant to be a hot key the console's pool moves go through (see INTEGRATION-V1.md), not the Safe |
 | Pool sizes | allocator | per event | Each event's pool is its loss cap: the engine's per-race budget becomes the pool's funding |
 | Void reasons | free `bytes32` | `"match_gone"`, `"late_tick"`… | Any non-zero reason is accepted, so new games bring their own without a contract change |
@@ -322,12 +407,12 @@ the same machine with the same harness at `84c7441`.
 
 | Per trade | Batch of 1 | Batch of 10 | Batch of 50 | Launch vault, batch of 50 |
 |---|---|---|---|---|
-| Open, one event | 113,087 | 66,922 | **63,318** | 59,770 |
-| Open, two events alternating | | 68,193 | 63,580 | |
-| Settle, one reading pair per event | 94,751 | 41,082 | **36,540** | 33,671 |
-| Settle, two events alternating | | 43,148 | 36,963 | |
-| Settle, each trade with its own reading pair | | 55,309 | 52,313 | 48,125 |
-| Settle, player's first ever | | 58,111 | 53,567 | 50,701 |
+| Open, one event | 111,513 | 68,173 | **64,897** | 59,770 |
+| Open, two events alternating | | 69,444 | 65,159 | |
+| Settle, one reading pair per event | 95,971 | 44,276 | **39,981** | 33,671 |
+| Settle, two events alternating | | 46,343 | 40,405 | |
+| Settle, each trade with its own reading pair | | 58,510 | 55,792 | 48,125 |
+| Settle, player's first ever | | 61,513 | 57,216 | 50,701 |
 
 So v1 costs about **3,500 more per open (+6%) and 2,900 more per settle (+9%)** in a batch of 50. About 500 and 400 of
 that is the lower optimizer setting (the launch vault rebuilt at 800 runs measures 60,298 and 34,063); the rest is the
@@ -340,17 +425,19 @@ price (about $0.003 per 100k gas), a trade opened and settled in a batch of 50 c
 
 | Suite | What it covers | Result |
 |---|---|---|
-| `test/InstantVault.t.sol` | Every function, and every revert or rejection: each custom error and each `Refusal` reason, with its index in the batch; pool refusals and their place in the check order; settle and void releasing exited trades; `releaseStale` | 118 pass |
+| `test/InstantVault.t.sol` | Every function, and every revert or rejection: each custom error and each `Refusal` reason, with its index in the batch; pool refusals and their place in the check order; settle and void releasing exited trades; `releaseStale` | 127 pass |
 | `test/Pools.t.sol` | One pool per event: the allocator's lifecycle and its refusals (zero event, already open, not open, whole units, more than the treasury or the pool, only the allocator), pool moves moving no token; a trade drawing only on its own pool; a short pool refusing while others are rich; wins, losses and fees staying in their pool; one batch across two events; settling on another event's evidence; **an event losing at most its own pool**; trade events carrying the event id; closing refused with locked money, a zero-liability trade or an exited trade; fees moving at sweep and close; exited trades' locks returning to their own pools; the allocator fuzzed (no token and no locked money ever moves) and with no path out | 26 pass |
 | `test/Modules.t.sol` | The registry (delay, cancel, close by admin or guardian, reopen, ids never reused, code hash pinned); a second module beside module 1; 11 hostile modules; `UpDownModule` directly, with fuzzed encoding round trips; per-game timing | 34 pass |
 | `test/RuleParity.t.sol` | Every outcome case of `up_and_down_and_tie`, the payout cases and the 1..2000 loop of `payout_rounds_down_and_never_mints`, and the due-time cases of `settling_waits_then_settles_then_gives_up`, against the pure functions and end to end. Outcome and payout rules fuzzed against an independent restatement | 7 pass |
 | `test/invariant/` | A handler drives random sequences of every state-changing function across two modules and **three events**: the allocator opening, topping up, sweeping and closing pools; exits handing trades back; `releaseStale` and settles or voids of handed-back trades; and attacks (an outsider or the allocator withdrawing someone's balance, the admin taking more than the treasury, the allocator sweeping locked money, funding past the treasury, reopening an open pool or acting as another role, the operator settling a forged record or one moved to another event, settling on another event's evidence, replays, griefing). Invariants: the books equal the token balance; money leaves only to its owner, the admin's sink or the fee recipient; balances, open stakes, liabilities, the treasury and each pool match a shadow ledger; each pool's locked money and open trades match its own trades, handed-back ones included; a closed pool holds nothing; the daily loss limit; no attack succeeded | 6 invariants pass (256 runs × 100 calls), plus two checks that the handler reaches the daily limit, closed pools and stale locks. Every path is reached in a 3,000-call run |
 | `test/Eip712.t.sol` | v1 digests (`Order.eventId`, `EventReading`, domain version 1) against `cast`-signed fixtures | 5 pass |
 | `test/Gas.t.sol` | The gas table | 10 pass |
+| `test/SettledFixture.t.sol` | Prints the vault's `settled` on 400 inputs: the fixture the engine's parity test reads (crisp-instant `tests/golden/vault-settled.json`) | 1 pass |
+| `test/GradedResults.t.sol` | Graded results (a share paid, the rest and the fee kept), whole refunds with their reason, a half-loss and a half-win with their fee refunded in proportion, the settlement formula fuzzed (it always adds up to the stake plus the lock, never mints, and equals its restatement), each module's own price ceiling, the operator's witness reaching the module within its limit, and the cash-out door (a close signed by the trade's own key pays its share; one signed by another key decides nothing) | 11 pass |
 | `test/KeyRotation.t.sol` | Replacing the operator, oracle, guardian and **allocator**: the delay to the second, cancel, a new proposal restarting the delay, each role handing over, the operator, oracle and allocator kept apart (also at execution), admin only (fuzzed) | 21 pass |
-| `test/audit/Audit.t.sol` | The audit's attack and edge-case tests, by role; see [AUDIT.md](AUDIT.md) | 53 pass |
+| `test/audit/Audit.t.sol` | The audit's attack and edge-case tests, by role; see [AUDIT.md](AUDIT.md) | 58 pass |
 
-`test/fork/run.sh` deploys v1 with the real deploy script on a local copy of BSC mainnet, reusing the real module 1,
+`test/fork/run.sh` deploys v1 with the real deploy script on a local copy of BSC mainnet (with new modules since 16 December 2026; not yet run on that version),
 and runs a real Kernel 0.3.1 account (Predict's ECDSA validator) through permission, deposit, fills and settles on two
 race pools at once, the pool refusals (24, 15), void, late void, pool moves, an exit with a trade open and its
 release, and closing both pools until the vault is empty, with real USDT. It sends nothing to BSC.
@@ -360,7 +447,7 @@ release, and closing both pools until the vault is empty, with real USDT. It sen
 1. **`unpause` (admin only) added.** The brief lists only `pause`. Without an unpause, one guardian action would end
    the vault for good. The admin (a multisig) restarts it, and the hot guardian key can only stop it.
 2. **`revoke(sessionKey)` added, callable by the wallet.** A revoked permission cannot be replayed, because its nonce
-   is spent.
+   is spent. Since the wallet delay it ends the permission `walletDelaySeconds` later rather than at once.
 3. **`exit` also opens for a stuck trade.** A live operator could keep posting other batches and never settle one
    player's trade, locking that stake for ever. So `exit` also opens when the caller's newest open trade is
    `silenceSeconds` old. Free balance can be withdrawn at any time anyway.
@@ -393,6 +480,9 @@ release, and closing both pools until the vault is empty, with real USDT. It sen
     could never back a trade. The treasury takes any amount, as the house did.
 17. **Refusal 23 is reserved.** `NoTradeSlot` is the Solana vault's own (no free trade slot); BSC never uses it, but
     keeps the number so `PoolClosed` is 24 on both chains.
+18. **The wallet delay (v1).** A wallet's own `withdraw` needs a request that has waited `walletDelaySeconds`, and its
+    `revoke` takes effect that long after. Owner's decision of 16 December 2026, so a wallet cannot cancel an accepted
+    order for free. See [The wallet delay](#the-wallet-delay).
 
 ## Not verified, and not built
 
@@ -405,6 +495,8 @@ release, and closing both pools until the vault is empty, with real USDT. It sen
   [INTEGRATION-V1.md](INTEGRATION-V1.md). The testnet end to end drives the vault directly.
 - **No independent audit.** The internal audit reviewed the first build line by line; [AUDIT.md](AUDIT.md) reviews
   v1's new surface. Slither was not run on v1 (not installed on the machine that built it).
-- **Contract size.** v1 is 23,028 bytes of runtime code at 800 optimizer runs, 1,548 under the 24,576-byte limit
-  (the launch vault: 22,978 at 10,000 runs). At 900 runs and above the compiler inlines past the limit. A further
-  feature will likely need code moved out (into a library or module).
+- **Contract size.** v1 is 24,222 bytes of runtime code at 800 optimizer runs, **354 under** the 24,576-byte limit
+  (the launch vault: 22,978 at 10,000 runs): 23,028 before the wallet delay (+544) and the graded results with
+  fee-proportional refunds, module ceilings, witness bytes and the cash-out door (+650). At 900 runs and above the compiler inlines past the limit. Any
+  further feature, or an audit fix of size, needs code moved out first (the public pure helpers and the registry are
+  the candidates).

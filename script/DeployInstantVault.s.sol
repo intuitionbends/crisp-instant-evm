@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Script, console} from "forge-std/Script.sol";
 import {InstantVault} from "../src/InstantVault.sol";
 import {UpDownModule} from "../src/modules/UpDownModule.sol";
+import {TimedUpDownModule} from "../src/modules/TimedUpDownModule.sol";
 import {TestUSDT} from "./TestUSDT.sol";
 
 interface IERC20Meta {
@@ -16,9 +17,10 @@ interface IERC20Meta {
 ///
 /// Role addresses come from the environment; every other setting is written here so it is reviewed in the code:
 ///   VAULT_ADMIN, VAULT_OPERATOR, VAULT_ORACLE, VAULT_GUARDIAN, VAULT_ALLOCATOR, VAULT_FEE_RECIPIENT
-/// Module 1: UPDOWN_MODULE names the UpDownModule already deployed for the launch vault, which v1 reuses (it holds no
-/// reference to any vault). Its code must hash to UPDOWN_MODULE_CODEHASH below and its caps must match. Unset, a new
-/// UpDownModule is deployed (a local or forked chain).
+/// Modules: a new UpDownModule (module 1) and a new TimedUpDownModule (module 2, Up/Down with a timed entry), both
+/// deployed here and registered with the vault, each with its own price ceiling, so they are live from the start with
+/// no module delay. The launch vault's UpDownModule cannot be reused: v1's module interface gives graded results and
+/// witness bytes (VAULT-DESIGN-PROPOSAL.md). Which of the two a market uses is the engine's choice (D6, still open).
 ///
 /// Dry run (no signer, nothing sent):
 ///   forge script script/DeployInstantVault.s.sol --rpc-url https://bsc-testnet-dataseed.bnbchain.org
@@ -44,9 +46,9 @@ contract DeployInstantVault is Script {
             feeRoundsUp: false, // fee rounds down to the cent
             silenceSeconds: 6 hours, // operator silence (or a trade this old) before exit opens
             dayOffsetSeconds: 8 hours, // daily loss limit day starts at midnight UTC+8
-            maxPriceX100: 1000, // price ceiling, 10.00x: covers the engine's 8.50x (Dota) and 7.91x (F1) with room for settings changes; cannot be raised later
             keyChangeDelay: 24 hours, // wait before a new operator, oracle, guardian or allocator key, or a new module, takes effect
-            moduleGasLimit: 200_000 // gas a rule module call may use
+            moduleGasLimit: 200_000, // gas a rule module call may use
+            walletDelaySeconds: 10 minutes // a wallet's own withdraw and revoke wait this long: well above the 120 s an order may wait to land
         });
     }
 
@@ -54,18 +56,17 @@ contract DeployInstantVault is Script {
     /// an entry at most 3 readings after the quoted one, so nothing above that can be signed even by mistake.
     uint32 internal constant UPDOWN_MAX_LATE = 20;
     uint32 internal constant UPDOWN_MAX_ENTRY_LAG = 3;
-    /// The code hash of the UpDownModule deployed for the launch vault on both BSC mainnet (0x7c13…5920) and testnet
-    /// (0xDEE7…981c): source 84c7441, built at 10,000 optimizer runs, caps 20 and 3 (immutables, so part of the code).
-    bytes32 internal constant UPDOWN_MODULE_CODEHASH =
-        0xf1c80d2a347f22fc4f64e058d0e754e17fec9e59b540432f39828f41f639cba9;
+    /// Each module's price ceiling (x100), fixed with the module: 10.00x covers the engine's 8.50x (Dota) and 7.91x
+    /// (F1) with room for settings changes. A market needing more arrives as a new module with its own.
+    uint16 internal constant UPDOWN_MAX_PRICE_X100 = 1000;
+    uint16 internal constant TIMED_MAX_PRICE_X100 = 1000;
+    /// Module 2's caps, the largest a signed order may say: lateness 20 s as module 1, and an entry wait of at most
+    /// 30 s (crypto waits 5 to 6 s; a wallet that signs each order itself needs longer). Immutable once deployed.
+    uint32 internal constant TIMED_MAX_LATE = 20;
+    uint32 internal constant TIMED_MAX_ENTRY_WAIT = 30;
 
-    function run() external returns (InstantVault vault, address token, UpDownModule updown) {
+    function run() external returns (InstantVault vault, address token, UpDownModule updown, TimedUpDownModule timed) {
         require(block.chainid == BSC_MAINNET || block.chainid == BSC_TESTNET, "not BSC mainnet (56) or testnet (97)");
-        updown = UpDownModule(vm.envOr("UPDOWN_MODULE", address(0)));
-        if (address(updown) != address(0)) {
-            require(address(updown).codehash == UPDOWN_MODULE_CODEHASH, "UPDOWN_MODULE is not the launch UpDownModule");
-        }
-
         vm.startBroadcast();
         if (block.chainid == BSC_MAINNET) {
             token = BSC_USDT;
@@ -75,20 +76,30 @@ contract DeployInstantVault is Script {
         }
         InstantVault.Config memory c = config(token);
         _checkBefore(c);
-        if (address(updown) == address(0)) updown = new UpDownModule(UPDOWN_MAX_LATE, UPDOWN_MAX_ENTRY_LAG);
-        address[] memory modules = new address[](1);
-        modules[0] = address(updown);
+        updown = new UpDownModule(UPDOWN_MAX_LATE, UPDOWN_MAX_ENTRY_LAG);
+        timed = new TimedUpDownModule(TIMED_MAX_LATE, TIMED_MAX_ENTRY_WAIT);
+        InstantVault.ModuleInit[] memory modules = new InstantVault.ModuleInit[](2);
+        modules[0] = InstantVault.ModuleInit({impl: address(updown), maxPriceX100: UPDOWN_MAX_PRICE_X100});
+        modules[1] = InstantVault.ModuleInit({impl: address(timed), maxPriceX100: TIMED_MAX_PRICE_X100});
         vault = new InstantVault(c, modules);
         vm.stopBroadcast();
 
         _checkAfter(vault, c);
-        (address impl, bytes32 codehash, bool open) = vault.modules(1);
+        (address impl, bool open, uint16 cap, bytes32 codehash) = vault.modules(1);
         require(impl == address(updown) && codehash == address(updown).codehash && open, "module 1");
+        require(cap == UPDOWN_MAX_PRICE_X100, "module 1 price ceiling");
         require(
             updown.maxLateCap() == UPDOWN_MAX_LATE && updown.maxEntryLagCap() == UPDOWN_MAX_ENTRY_LAG, "module 1 caps"
         );
+        (impl, open, cap, codehash) = vault.modules(2);
+        require(impl == address(timed) && codehash == address(timed).codehash && open, "module 2");
+        require(cap == TIMED_MAX_PRICE_X100, "module 2 price ceiling");
+        require(timed.maxLateCap() == TIMED_MAX_LATE && timed.maxEntryWaitCap() == TIMED_MAX_ENTRY_WAIT, "module 2 caps");
+        (impl,,,) = vault.modules(3);
+        require(impl == address(0), "no module 3");
         console.log("token          ", token);
-        console.log("UpDownModule (1)", address(updown), address(updown).codehash == UPDOWN_MODULE_CODEHASH ? "(reused)" : "(new)");
+        console.log("UpDownModule (1)", address(updown));
+        console.log("TimedUpDownModule (2)", address(timed));
         console.log("InstantVault deployed at", address(vault));
     }
 
@@ -134,9 +145,9 @@ contract DeployInstantVault is Script {
         require(v.feeRoundsUp() == c.feeRoundsUp, "fee rounding");
         require(v.silenceSeconds() == c.silenceSeconds, "silence");
         require(v.dayOffsetSeconds() == c.dayOffsetSeconds, "day offset");
-        require(v.maxPriceX100() == c.maxPriceX100, "max price");
         require(v.moduleGasLimit() == c.moduleGasLimit, "module gas limit");
         require(v.keyChangeDelay() == c.keyChangeDelay, "key change delay");
+        require(v.walletDelaySeconds() == c.walletDelaySeconds, "wallet delay");
         (uint128 fees,, uint16 feeBps, bool paused) = v.state();
         require(fees == 0 && feeBps == 0 && !paused, "fresh state");
         require(v.treasury() == 0, "empty treasury");

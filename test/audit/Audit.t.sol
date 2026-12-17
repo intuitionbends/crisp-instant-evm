@@ -126,7 +126,7 @@ contract OperatorCompromiseTest is Base {
     function test_cannotSettleOnAnythingButTheFirstReadingAtOrAfter() public {
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1), witness: ""});
         // Skipping a reading to land on one that suits the house.
         _expectSettleRevert(
             items,
@@ -160,7 +160,7 @@ contract OperatorCompromiseTest is Base {
     function test_cannotSettleWithReadingsTheOracleDidNotSign() public {
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1), witness: ""});
         (, uint256 opKey) = makeAddrAndKey("operator");
         InstantVault.SignedReading memory q = _reading(MARKET, seq + 1, 630, -9);
         q.signature = _sign(opKey, vault.hashReading(q.eventId, q.reading));
@@ -184,7 +184,7 @@ contract OperatorCompromiseTest is Base {
             if (f == 7) r.module = 2;
             if (f == 8) r.epoch = 1;
             InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-            items[0] = InstantVault.SettleItem({id: c.id, trade: r, evidence: _idx(0, 1)});
+            items[0] = InstantVault.SettleItem({id: c.id, trade: r, evidence: _idx(0, 1), witness: ""});
             _expectSettleRevert(
                 items,
                 _two(
@@ -303,22 +303,20 @@ contract UserAttackTest is Base {
         vm.expectRevert(InstantVault.OperatorActive.selector);
         vault.exit();
         // Withdraw reaches only the free balance, never the stake in the trade.
-        vm.prank(eve);
-        vault.withdraw(eve, type(uint256).max);
+        _walletWithdraw(eve, type(uint256).max);
         assertEq(_openStake(eve), 10 * USDT);
     }
 
-    /// The fix for batch griefing: a player who empties their balance or revokes their key just before the batch
-    /// lands only loses their own order; everyone else's opens.
+    /// The fix for batch griefing: an order that fails its own checks only loses itself; everyone else's opens.
+    /// (A wallet can no longer make its own accepted order fail by withdrawing or revoking: see the tests below.)
     function test_cannotStopOtherPlayersTrades() public {
+        vm.prank(operator);
+        vault.withdraw(eve, 95 * USDT);
         InstantVault.SignedReading memory r = _reading(MARKET, seq, 600, 0);
         InstantVault.Fill[] memory items = new InstantVault.Fill[](3);
-        items[0] = _fill(_order(eve, 0, 10 * USDT, 30), eveSessionKey, 190, 0, 0);
+        items[0] = _fill(_order(eve, 0, 10 * USDT, 30), eveSessionKey, 190, 0, 0); // over her balance
         items[1] = _fill(_order(alice, 0, 10 * USDT, 30), aliceSessionKey, 190, 0, 0);
-        items[2] = _fill(_order(eve, 1, 10 * USDT, 30), eveSessionKey, 190, 0, 0);
-        // Eve front-runs: empties her balance, then revokes her key.
-        vm.prank(eve);
-        vault.withdraw(eve, type(uint256).max);
+        items[2] = _fill(_order(eve, 1, 10 * USDT, 30), aliceSessionKey, 190, 0, 0); // signed by a key not hers
         vm.recordLogs();
         vm.prank(operator);
         vault.openTrades(items, _one(r));
@@ -327,15 +325,82 @@ contract UserAttackTest is Base {
             _eventFor(logs, InstantVault.OrderRejected.selector, vault.hashOrder(items[0].order));
         assertTrue(f0);
         assertEq(uint8(w0), uint8(InstantVault.Refusal.BalanceShort));
+        (bool f2,, InstantVault.Refusal w2) =
+            _eventFor(logs, InstantVault.OrderRejected.selector, vault.hashOrder(items[2].order));
+        assertTrue(f2);
+        assertEq(uint8(w2), uint8(InstantVault.Refusal.NoPermission));
         assertEq(_openStake(alice), 10 * USDT, "Alice's trade opened");
+        assertEq(_openStake(eve), 0);
+    }
 
-        vm.prank(eve);
+    /// The free cancel, closed: once an order is accepted, nothing its wallet does can make it fail on chain within
+    /// the wallet delay. Eve asks to withdraw (her withdraw is not open yet) and revokes the key; the order still opens.
+    function test_walletCannotUndoAnAcceptedOrder() public {
+        InstantVault.Fill memory accepted = _fill(_order(eve, 0, 100 * USDT, 30), eveSessionKey, 190, 0, 0);
+        InstantVault.SignedReading memory r = _reading(MARKET, seq, 600, 0);
+        vm.startPrank(eve);
+        vault.requestWithdrawal();
+        vm.expectRevert(
+            abi.encodeWithSelector(InstantVault.WithdrawalNotReady.selector, block.timestamp + vault.walletDelaySeconds())
+        );
+        vault.withdraw(eve, type(uint256).max);
         vault.revoke(eveSession);
-        InstantVault.Fill[] memory more = new InstantVault.Fill[](2);
-        more[0] = _fill(_order(eve, 0, 1 * USDT, 30), eveSessionKey, 190, 0, 0);
-        more[1] = _fill(_order(alice, 1, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
-        _openExpectRejected(more, _one(r), 0, InstantVault.Refusal.NoPermission);
-        assertEq(_openStake(alice), 11 * USDT);
+        vm.stopPrank();
+        // The operator lands the order at the last second of its deadline, well inside the wallet delay.
+        vm.warp(accepted.order.deadline);
+        vm.prank(operator);
+        vault.openTrades(_one(accepted), _one(r));
+        assertTrue(vault.trades(vault.hashOrder(accepted.order)) != bytes32(0), "the accepted order opened");
+        assertEq(_openStake(eve), 100 * USDT);
+        assertEq(_balance(eve), 0);
+    }
+
+    /// What the vault leaves to the operator, pinned so it stays written down. A request that has waited out the delay
+    /// is an instant withdrawal again, so the operator must accept no order from a wallet while it has a request
+    /// (from the request until it is used or taken back), or the wallet can still cancel that order for free.
+    function test_residual_aMaturedRequestCanUndoAnOrder() public {
+        vm.prank(eve);
+        vault.requestWithdrawal();
+        vm.warp(block.timestamp + vault.walletDelaySeconds());
+        InstantVault.Fill memory accepted = _fill(_order(eve, 0, 10 * USDT, 30), eveSessionKey, 190, 0, 0);
+        vm.prank(eve);
+        vault.withdraw(eve, type(uint256).max);
+        _openExpectRejected(_one(accepted), _one(_reading(MARKET, seq, 600, 0)), 0, InstantVault.Refusal.BalanceShort);
+    }
+
+    /// Exit opens after `silenceSeconds` without an operator call, and empties the balance at once. The operator must
+    /// call well inside that even when idle: an empty `voidTrades` is a call that changes nothing else.
+    function test_residual_operatorSilenceOpensExitAndAHeartbeatClosesIt() public {
+        vm.warp(block.timestamp + vault.silenceSeconds() - 1);
+        vm.prank(operator);
+        vault.voidTrades(new InstantVault.VoidItem[](0));
+        (, uint40 lastOperatorAt,,) = vault.state();
+        assertEq(lastOperatorAt, block.timestamp);
+        vm.warp(block.timestamp + vault.silenceSeconds() - 1);
+        vm.prank(eve);
+        vm.expectRevert(InstantVault.OperatorActive.selector);
+        vault.exit();
+        assertEq(_balance(eve), 100 * USDT);
+
+        // Without it, an exit lands ahead of an accepted order and the order fails.
+        vm.warp(block.timestamp + 1);
+        InstantVault.Fill memory accepted = _fill(_order(eve, 0, 10 * USDT, 30), eveSessionKey, 190, 0, 0);
+        vm.prank(eve);
+        vault.exit();
+        _openExpectRejected(_one(accepted), _one(_reading(MARKET, seq, 600, 0)), 0, InstantVault.Refusal.BalanceShort);
+    }
+
+    /// A newer permission for the same key replaces the old one at once, so one with smaller limits makes an accepted
+    /// order fail. The wallet signs it, but only the operator lands it: the operator must hold a new permission back
+    /// until every order the wallet has waiting has landed.
+    function test_residual_aNewerPermissionCanUndoAnOrder() public {
+        InstantVault.Fill memory accepted = _fill(_order(eve, 0, 10 * USDT, 30), eveSessionKey, 190, 0, 0);
+        InstantVault.Permission memory smaller = _permission(eve, eveSession, 2);
+        smaller.perTradeMax = 1 * USDT;
+        _authorise(smaller, eveKey);
+        _openExpectRejected(
+            _one(accepted), _one(_reading(MARKET, seq, 600, 0)), 0, InstantVault.Refusal.OverPerTradeMax
+        );
     }
 
     /// Exiting at the last moment cannot stop a settle batch for others either.
@@ -347,8 +412,8 @@ contract UserAttackTest is Base {
         vm.prank(eve);
         vault.exit();
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](2);
-        items[0] = InstantVault.SettleItem({id: e.id, trade: e.rec, evidence: _idx(0, 1)});
-        items[1] = InstantVault.SettleItem({id: a.id, trade: a.rec, evidence: _idx(0, 1)});
+        items[0] = InstantVault.SettleItem({id: e.id, trade: e.rec, evidence: _idx(0, 1), witness: ""});
+        items[1] = InstantVault.SettleItem({id: a.id, trade: a.rec, evidence: _idx(0, 1), witness: ""});
         InstantVault.SignedReading[] memory rs = _two(_reading(MARKET, seq, 629, 0), _reading(MARKET, seq + 1, 630, 5));
         vm.prank(operator);
         vault.settleTrades(items, rs);
@@ -431,8 +496,7 @@ contract AdminGuardianLimitsTest is Base {
         vm.prank(operator);
         vault.voidTrades(v); // voids while paused
         vault.withdrawFees(); // fee sweep while paused
-        vm.prank(alice);
-        vault.withdraw(alice, type(uint256).max); // withdraw while paused
+        _walletWithdraw(alice, type(uint256).max); // the wallet's own request and withdrawal, while paused
         assertEq(_balance(alice), 0);
         vm.prank(guardian);
         vm.expectRevert(InstantVault.NotAdmin.selector);
@@ -674,12 +738,30 @@ contract ReentrancyTest is Base {
         vm.stopPrank();
     }
 
+    /// The operator pays the player, whose token hook withdraws again on its own matured request: it gets what is
+    /// left and never more than the balance.
     function test_reenteringWithdrawTakesOnlyWhatIsLeft() public {
+        player.requestWithdrawal();
+        vm.warp(block.timestamp + v.walletDelaySeconds());
         player.setMode(1);
-        player.withdraw(30 * USDT);
+        vm.prank(operator);
+        v.withdraw(address(player), 30 * USDT);
+        assertEq(player.reentrySucceeded(), 1);
         assertEq(hook.balanceOf(address(player)), 100 * USDT, "never more than the balance");
         assertEq(v.balanceOf(address(player)), 0);
         assertEq(hook.balanceOf(address(v)), 0);
+    }
+
+    /// The player's own withdrawal uses up its request before the token is sent, so withdrawing again from inside
+    /// the transfer finds no request.
+    function test_reenteringItsOwnWithdrawGetsNothingMore() public {
+        player.requestWithdrawal();
+        vm.warp(block.timestamp + v.walletDelaySeconds());
+        player.setMode(1);
+        player.withdraw(30 * USDT);
+        assertEq(player.reentrySucceeded(), 0);
+        assertEq(hook.balanceOf(address(player)), 30 * USDT);
+        assertEq(v.balanceOf(address(player)), 70 * USDT);
     }
 
     function test_reenteringExitGetsNothingMore() public {
@@ -722,6 +804,11 @@ contract PauseMatrixTest is Base {
         vm.prank(alice);
         vault.revoke(makeAddr("tablet"));
         vm.prank(alice);
+        vault.requestWithdrawal();
+        vm.warp(block.timestamp + vault.walletDelaySeconds());
+        vm.prank(alice);
+        vault.withdraw(alice, 1);
+        vm.prank(operator);
         vault.withdraw(alice, 1);
         vault.withdrawFees();
         vm.startPrank(admin);

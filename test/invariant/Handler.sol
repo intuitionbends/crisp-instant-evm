@@ -36,6 +36,9 @@ contract Handler is Test {
 
     address[N] public actors;
     uint256[N] internal sessionKeys;
+    /// The share a toy module's graded result pays, set with its evidence and read when it is booked.
+    uint32 internal pendingShare;
+    uint32 internal pendingRefund;
     address[N] internal sessions;
     bytes32[EVENTS] public events;
 
@@ -275,10 +278,18 @@ contract Handler is Test {
         bytes32 m = o.rec.marketId;
         uint64 s = nextSeq[m];
         if (o.rec.module == TOY) {
+            // 0 won, 1 lost, 2 tied, 3 void, 4 graded: part of the stake refunded with its fee, a share of the rest paid.
+            uint256 kind = toyOutcome % 5;
+            uint32 refund = uint32((toyOutcome >> 8) % 1_000_001);
+            uint32 share = uint32((toyOutcome >> 40) % 1_000_001);
+            // Whole refunds and plain halves are common shapes (a void, a half-loss, a half-win): give them weight.
+            if ((toyOutcome >> 72) % 4 == 0) refund = uint32(((toyOutcome >> 74) % 3) * 500_000);
+            pendingRefund = refund;
+            pendingShare = share;
             nextSeq[m] = s + 1;
             rs = new InstantVault.SignedReading[](1);
-            rs[0] = _signed(e, m, s, 0, bytes32(toyOutcome & 3));
-            return (rs, _idx(0), toyOutcome & 3);
+            rs[0] = _signed(e, m, s, 0, bytes32((uint256(share) << 40) | (uint256(refund) << 8) | kind));
+            return (rs, _idx(0), kind);
         }
         nextSeq[m] = s + 2;
         rs = new InstantVault.SignedReading[](2);
@@ -302,6 +313,15 @@ contract Handler is Test {
         if (expect == 0) {
             shadowBalance[a] += pay * CENT;
             p.fees += fee * CENT;
+        } else if (expect == 4) {
+            // The graded formula, restated here on its own (InstantVault.settled): integers, each step rounded down.
+            uint256 net = o.rec.stakeUnits - fee;
+            uint256 netBack = net * pendingRefund / 1_000_000;
+            uint256 feeBack = fee * pendingRefund / 1_000_000;
+            uint256 won = ((net - netBack) * o.rec.priceX100 / 100) * pendingShare / 1_000_000;
+            shadowBalance[a] += (netBack + feeBack + won) * CENT;
+            p.free += (pay - netBack - won) * CENT;
+            p.fees += (fee - feeBack) * CENT;
         } else if (expect == 1) {
             p.free += (liab + o.rec.stakeUnits - fee) * CENT;
             p.fees += fee * CENT;
@@ -363,9 +383,10 @@ contract Handler is Test {
         bytes32 m = toy ? keccak256("toy") : (kind % 3 == 1 ? keccak256("m1") : keccak256("m0"));
         uint64 s = nextSeq[m]++;
         int64 entryLine = int64(_bound(line, -50_000, 50_000));
-        (,,, uint32 epoch,,,) = vault.players(a);
+        (,,, uint32 epoch,,,,) = vault.players(a);
         InstantVault.TradeRecord memory rec = InstantVault.TradeRecord({
             wallet: a,
+            sessionKey: sessions[who % N],
             module: toy ? TOY : UPDOWN,
             eventId: events[(uint256(sideSeed) / 4 + kind) % EVENTS],
             marketId: m,
@@ -408,7 +429,8 @@ contract Handler is Test {
             signature: _sign(sessionKeys[i], vault.hashOrder(it)),
             priceX100: rec.priceX100,
             feeBps: rec.feeBps,
-            entry: _idx(0)
+            entry: _idx(0),
+            witness: ""
         });
         InstantVault.SignedReading[] memory rs = new InstantVault.SignedReading[](1);
         rs[0] = _signed(rec.eventId, rec.marketId, s, 600, _line(entryLine));
@@ -445,14 +467,14 @@ contract Handler is Test {
         (InstantVault.SignedReading[] memory rs, uint256[] memory idx, uint256 expect) =
             _evidence(o, line, _bound(late, 0, 25), toyOutcome);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx});
+        items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx, witness: ""});
         vm.prank(operator);
         vault.settleTrades(items, rs);
         _book(o, expect);
         lastSettled = o;
         haveSettled = true;
         _removeOpen(k);
-        trades[expect == 3 ? "settleVoid" : "settle"]++;
+        trades[expect == 3 ? "settleVoid" : (expect == 4 ? "settlePartial" : "settle")]++;
     }
 
     // ------------------------------------------------------------------------------------ replays and griefing
@@ -485,7 +507,7 @@ contract Handler is Test {
         (InstantVault.SignedReading[] memory rs, uint256[] memory idx,) =
             _evidence(o, int64(_bound(line, -50_000, 50_000)), 0, toyOutcome);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx});
+        items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx, witness: ""});
         vm.prank(operator);
         vault.settleTrades(items, rs); // must not revert: skipped
         (uint256 freeAfter,, uint256 feesAfter,) = _pool(o.rec.eventId);
@@ -495,8 +517,9 @@ contract Handler is Test {
         trades["replaySettle"]++;
     }
 
-    /// A player empties their balance just before a batch with someone else's order lands. The other order must
-    /// still open, and the griefer's must be rejected without taking anything.
+    /// A player tries to empty their balance just before a batch with someone else's order lands. Their own withdrawal
+    /// is not open (a fresh request waits the wallet delay); the other order must still open, and the griefer's
+    /// (bigger than their balance) must be rejected without taking anything.
     function griefBatch(uint256 griefer, uint256 stakeSeed) external {
         if (_paused()) return;
         uint256 gi = griefer % N;
@@ -507,16 +530,17 @@ contract Handler is Test {
         bytes32 e = events[0];
         // The victim needs balance for the trade, and room under the cap and the daily limit.
         if (shadowBalance[v] < stakeCents * CENT) return;
-        (, uint48 vOpen,,,, uint32 vDay, int64 vLoss) = vault.players(v);
+        (, uint48 vOpen,,,, uint32 vDay, int64 vLoss,) = vault.players(v);
         int256 lossToday = vDay == vault.today() && vLoss > 0 ? int256(vLoss) : int256(0);
         if (lossToday + int256(uint256(vOpen) + stakeCents) > int256(DAILY_LIMIT / CENT)) return;
         if (!shadowPools[e].open || shadowPools[e].free < stakeCents * CENT * 4) return;
 
         bytes32 m = keccak256("m0");
         uint64 s = nextSeq[m]++;
-        (,,, uint32 epoch,,,) = vault.players(v);
+        (,,, uint32 epoch,,,,) = vault.players(v);
         InstantVault.TradeRecord memory rec = InstantVault.TradeRecord({
             wallet: v,
+            sessionKey: sessions[vi],
             module: UPDOWN,
             eventId: e,
             marketId: m,
@@ -529,11 +553,12 @@ contract Handler is Test {
         });
         InstantVault.TradeRecord memory gRec = InstantVault.TradeRecord({
             wallet: g,
+            sessionKey: sessions[gi],
             module: UPDOWN,
             eventId: e,
             marketId: m,
             side: 0,
-            stakeUnits: uint64(_min(stakeCents + shadowBalance[g] / CENT + 1, 100_000)),
+            stakeUnits: uint64(_min(stakeCents + shadowBalance[g] / CENT + 1, 100_001)), // over the balance, or over the 1,000 USDT per-trade maximum
             priceX100: 190,
             feeBps: 0,
             epoch: 0,
@@ -547,9 +572,13 @@ contract Handler is Test {
 
         if (shadowBalance[g] != 0) {
             vm.prank(g);
-            vault.withdraw(g, type(uint256).max);
-            ghostOut[g] += shadowBalance[g];
-            shadowBalance[g] = 0;
+            vault.requestWithdrawal();
+            vm.prank(g);
+            try vault.withdraw(g, type(uint256).max) {
+                attacksSucceeded++; // a wallet withdrew without waiting
+            } catch {}
+            vm.prank(g);
+            vault.withdraw(g, 0); // takes the request back
         }
         vm.prank(operator);
         vault.openTrades(items, rs);
@@ -580,7 +609,8 @@ contract Handler is Test {
             signature: _sign(sessionKeys[i], vault.hashOrder(it)),
             priceX100: 190,
             feeBps: 0,
-            entry: _idx(0)
+            entry: _idx(0),
+            witness: ""
         });
     }
 
@@ -597,15 +627,35 @@ contract Handler is Test {
         trades["void"]++;
     }
 
+    /// The operator withdraws at once; the wallet itself asks, waits the wallet delay, then withdraws.
     function withdraw(uint256 who, uint256 amount, bool byOperator) external {
         address a = actors[who % N];
         if (shadowBalance[a] == 0) return;
         amount = _bound(amount, 1, shadowBalance[a]);
+        if (!byOperator) {
+            (,,,,,,, uint32 at) = vault.players(a);
+            if (at == 0 || vm.getBlockTimestamp() < at) {
+                vm.prank(a);
+                vault.requestWithdrawal();
+                _warp(vault.walletDelaySeconds());
+            }
+            trades["withdrawByWallet"]++;
+        }
         vm.prank(byOperator ? operator : a);
         vault.withdraw(a, amount);
         shadowBalance[a] -= amount;
         ghostOut[a] += amount;
         trades["withdraw"]++;
+    }
+
+    /// A wallet asks to withdraw. Nothing moves; its own withdrawal opens a wallet delay later.
+    function requestWithdrawal(uint256 who) external {
+        address a = actors[who % N];
+        uint256 before = vault.balanceOf(a);
+        vm.prank(a);
+        vault.requestWithdrawal();
+        if (vault.balanceOf(a) != before) attacksSucceeded++;
+        trades["requestWithdrawal"]++;
     }
 
     /// The player's way out: paid at once; their open trades are handed back and keep their locks in their pools.
@@ -660,7 +710,7 @@ contract Handler is Test {
             (InstantVault.SignedReading[] memory rs, uint256[] memory idx,) =
                 _evidence(o, int64(_bound(line, -50_000, 50_000)), 0, 0);
             InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-            items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx});
+            items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx, witness: ""});
             vm.prank(operator);
             vault.settleTrades(items, rs);
         }
@@ -799,6 +849,22 @@ contract Handler is Test {
 
     // ------------------------------------------------------------------------------------------ attacks
 
+    /// A wallet tries to withdraw before its request has waited the wallet delay. Must always fail.
+    function attackEarlyWithdraw(uint256 who, uint256 wait) external {
+        address a = actors[who % N];
+        if (shadowBalance[a] == 0) return;
+        vm.prank(a);
+        vault.requestWithdrawal();
+        _warp(_bound(wait, 0, vault.walletDelaySeconds() - 1));
+        vm.prank(a);
+        try vault.withdraw(a, 1) {
+            attacksSucceeded++;
+        } catch {}
+        vm.prank(a);
+        vault.withdraw(a, 0); // takes the request back
+        trades["attackEarlyWithdraw"]++;
+    }
+
     /// Anyone but the owner or the operator tries to move a player's balance. Must always fail.
     function attackWithdraw(uint256 attackerSeed, uint256 victim, uint256 amount) external {
         address v = actors[victim % N];
@@ -862,7 +928,7 @@ contract Handler is Test {
         bytes32 other = events[(mine + 1 + otherSeed % (EVENTS - 1)) % EVENTS];
         (InstantVault.SignedReading[] memory rs, uint256[] memory idx,) = _evidenceIn(other, o, 1, 0, 0);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx});
+        items[0] = InstantVault.SettleItem({id: o.id, trade: o.rec, evidence: idx, witness: ""});
         vm.prank(operator);
         try vault.settleTrades(items, rs) {
             attacksSucceeded++;
@@ -878,6 +944,7 @@ contract Handler is Test {
         Open memory forged = Open({id: o.id, rec: o.rec, entryLine: o.entryLine});
         InstantVault.TradeRecord memory r = InstantVault.TradeRecord({
             wallet: o.rec.wallet,
+            sessionKey: o.rec.sessionKey,
             module: o.rec.module,
             eventId: o.rec.eventId,
             marketId: o.rec.marketId,
@@ -898,7 +965,7 @@ contract Handler is Test {
         forged.rec = r;
         (InstantVault.SignedReading[] memory rs, uint256[] memory idx,) = _evidence(forged, 1, 0, toyOutcome);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: o.id, trade: r, evidence: idx});
+        items[0] = InstantVault.SettleItem({id: o.id, trade: r, evidence: idx, witness: ""});
         vm.prank(operator);
         try vault.settleTrades(items, rs) {
             attacksSucceeded++;

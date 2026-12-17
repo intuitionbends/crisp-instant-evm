@@ -6,6 +6,12 @@ contract; **not built**. The contract is [src/InstantVault.sol](src/InstantVault
 [README](README.md#pools-per-event); the shared spec with the Solana vault is the same (each chain's names differ).
 The launch vault keeps running unchanged until the migration ([MIGRATION-V1.md](MIGRATION-V1.md)).
 
+**Reopened by the owner, 16 December 2026.** Instant Markets (the engine and these contracts) is to stand alone as a
+venue that crisp-app integrates, decoupled from the rest of CRISP. The order of work is now: the contract fixes builders
+need (the wallet delay, module 2 at deploy: done in this repository), v1 deployed on mainnet and wired into the engine,
+then the builder module (`crisp-instant/docs/builder-module-plan.md`). Where the operator, oracle and allocator live
+(crisp-trading below) is to be decided again before this integration is built. Everything else here stands.
+
 ## The one idea
 
 Today the engine caps each race or match with a loss budget it keeps itself (`rules::stake_that_fits`, budgets per
@@ -96,6 +102,57 @@ the first, local refusal. What the engine called "the house" for a trade becomes
 4. **Trades turned down** shows refusal 24 as "no pool for this event".
 5. **Alerts** in the console's feed for every allocator move, and for any chain `PoolClosed` or `HouseShort` (the engine
    should have refused first).
+
+## The wallet delay (added 16 December 2026)
+
+A wallet's own `withdraw` now needs a `requestWithdrawal` that has waited `walletDelaySeconds` (10 minutes), and its
+`revoke` ends the key that long after (README, "The wallet delay"; AUDIT.md W-01 to W-06). The vault keeps a wallet
+from undoing an order the operator accepted, but only if the engine and the operator keep three rules:
+
+1. **No order from a wallet with a withdrawal request.** The operator watches `WithdrawalRequested(wallet, at)`
+   (`at` 0: taken back) and the wallet's own `Withdrawn(wallet, by == wallet, amount)`, and posts both to the engine,
+   which refuses vault orders from that wallet from the request until it is used or taken back, and moves the books on
+   the withdrawal (it is the wallet's own move out: no hold was placed). After a restart the engine reads every
+   account's `withdrawableAt` (the `players()` getter's eighth field) before taking orders. A request made after an
+   order was accepted cannot open before that order's deadline. For one made before, the engine has
+   `walletDelaySeconds` less the longest order life (about 8 minutes at 10 minutes and 120 s) to learn of it. So the
+   engine also reads every account's `withdrawableAt` once a minute (one multicall), and refuses vault orders when
+   neither that read nor the watcher is fresher than the margin. `walletDelaySeconds` must stay above the order
+   lifetime the engine signs or accepts (`ORDER_TTL_S`, 120 s on BSC).
+2. **A heartbeat, and no order near operator silence.** `exit` opens after `silenceSeconds` (6 hours) without an
+   operator call. The operator sends an empty `voidTrades([])` when it has sent nothing for an hour, and the engine
+   refuses vault orders once the last operator call is more than `silenceSeconds` less an hour old, and orders from a
+   wallet whose newest open trade is that old.
+3. **A new permission waits for the wallet's accepted orders.** The operator sends `authorise` for a wallet only when
+   none of its orders is booked and not yet landed, and the engine takes no order from the wallet while that
+   `authorise` is waiting.
+
+And one more the event gives for free: on `Revoked(wallet, key, until)` the engine stops taking that key's orders at
+once (and marks the account's permission as ending at `until`).
+
+**Deploy.** `script/DeployInstantVault.s.sol` sets `walletDelaySeconds` and registers module 2
+(`TimedUpDownModule`, caps 20 s lateness and 30 s entry wait) as an initial module, so both are live from the first
+block with no module delay. The ABI changes for crisp-trading's v1 shapes: `players()` returns eight fields, `Revoked`
+carries `until`, and there is a new event `WithdrawalRequested`, a new function `requestWithdrawal()` and a new error
+`WithdrawalNotReady(uint256)`.
+
+## Graded results and module ceilings (added 16 December 2026)
+
+v1's module interface changed (VAULT-DESIGN-PROPOSAL.md, D1; README, "Rule modules"). For the operator and the engine:
+
+- **Shapes.** A `Fill` and a `SettleItem` gain `bytes witness` (empty unless a module's terms say otherwise). A
+  `TradeRecord` gains `address sessionKey` after `wallet`, and the operator hands the record back unchanged as before.
+  `Order`, `Permission` and `EventReading` do not change.
+- **Results.** Every module decision is `TradeSettled(id, wallet, eventId, refundPpm, sharePpm, reason, returned,
+  fee)`: a win is (0, 1,000,000), a loss (0, 0), a tie or a late reading (1,000,000, 0) with its reason, a half-loss
+  (500,000, 0). `TradeVoided` is now only the operator's void.
+- **The engine books a settle by the same integer formula** (README, "What it holds"; `InstantVault.settled`), step for
+  step, in `i128`, never `f64`, and checks it against the amounts the chain reports. A parity test runs the engine's
+  restatement against the vault's `settled` on the same random inputs.
+- **Modules.** The deploy registers new modules (module 1 and module 2), each with its own price ceiling (10.00x), and
+  `modules(id)` answers `(impl, open, maxPriceX100, codehash)`. The engine refuses a price above the module's ceiling
+  before it sends an order.
+- **Refusal 25**, `WitnessTooLong`, is appended.
 
 ## The Solana rail (same spec, its own mechanics)
 

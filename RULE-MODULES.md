@@ -21,6 +21,18 @@ vault and before mainnet.
 >   code hash): it holds no reference to any vault, so a v1 vault registers the same contract at deploy.
 > - The house in the table below is now one pool per event, plus a treasury that backs nothing; see the README.
 
+> **Graded results (InstantVault v1, 16 December 2026).** The owner asked for a vault that is generic for every future
+> module's rules (VAULT-DESIGN-PROPOSAL.md, D1). The interface below is the first one; v1's is in `src/RuleModule.sol`:
+>
+> - `decide` answers two shares in parts per million, the part of the stake refunded with its fee and the share of the
+>   rest's maximum paid, and a reason (a win is none refunded and all paid, a tie or a void all refunded), not Won,
+>   Lost, Tied or Void. The vault does the arithmetic in integers (README, "What it holds").
+> - `open` and `decide` are given the trade's price, read-only, and the operator's `witness` bytes; `decide` is also given
+>   the trade's id and the session key that signed it (the cash-out door).
+> - Each module has its own price ceiling, set with it at registration, in place of the vault-wide `maxPriceX100`.
+> - The vault still keeps the money and the price: a module never sees an amount. Every module is rebuilt for it, so
+>   the launch vault's module 1 is not reused.
+
 ## The idea
 
 The vault keeps the money. A module decides trades.

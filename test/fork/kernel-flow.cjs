@@ -1,6 +1,6 @@
 // Mainnet-copy check of InstantVault v1 (one pool per event) against a real Kernel 0.3.1 account using Predict's
-// ECDSA validator, real BSC USDT and the real module 1 deployed for the launch vault. Runs against anvil forked from
-// BSC mainnet on 127.0.0.1:8556. Uses only anvil's public test keys.
+// ECDSA validator and real BSC USDT, with the modules the deploy script deploys. Runs against anvil forked from BSC
+// mainnet on 127.0.0.1:8556. Uses only anvil's public test keys.
 const { createRequire } = require("node:module");
 const req = createRequire(require("node:path").resolve(process.env.CRISP_TRADING_DIR || require("node:path").join(__dirname, "../../../crisp-trading"), "package.json"));
 const viem = req("viem");
@@ -13,7 +13,6 @@ const RPC = "http://127.0.0.1:8556";
 const VAULT = process.argv[2];
 const USDT = "0x55d398326f99059fF775485246999027B3197955";
 const PREDICT_VALIDATOR = "0x845ADb2C711129d4f3966735eD98a9F09fC4cE57";
-const MODULE_1 = "0x7c13573ADEef58Db7330981B811aF05644E25920"; // UpDownModule, deployed for the launch vault
 const bsc = viem.defineChain({ id: 56, name: "bsc-fork", nativeCurrency: { name: "BNB", symbol: "BNB", decimals: 18 }, rpcUrls: { default: { http: [RPC] } } });
 const pub = viem.createPublicClient({ chain: bsc, transport: viem.http(RPC) });
 const keys = {
@@ -26,7 +25,7 @@ const keys = {
 };
 const acct = Object.fromEntries(Object.entries(keys).map(([k, v]) => [k, privateKeyToAccount(v)]));
 const wallet = a => viem.createWalletClient({ account: a, chain: bsc, transport: viem.http(RPC) });
-const RECORD = "(address wallet,uint32 module,bytes32 eventId,bytes32 marketId,uint8 side,uint64 stakeUnits,uint16 priceX100,uint16 feeBps,uint32 epoch,bytes32 state)";
+const RECORD = "(address wallet,address sessionKey,uint32 module,bytes32 eventId,bytes32 marketId,uint8 side,uint64 stakeUnits,uint16 priceX100,uint16 feeBps,uint32 epoch,bytes32 state)";
 const ORDER = "(address wallet,uint32 module,bytes32 eventId,bytes32 marketId,uint8 side,uint256 stake,uint16 minPriceX100,uint16 maxFeeBps,bytes terms,uint256 nonce,uint64 deadline)";
 const SIGNED_READING = "(bytes32 eventId,(bytes32 marketId,uint64 seq,int64 clock,bytes32 line) reading,bytes signature)";
 const abi = viem.parseAbi([
@@ -34,6 +33,8 @@ const abi = viem.parseAbi([
   "function deposit(address wallet,address sessionKey,uint256 amount)",
   "function withdraw(address wallet,uint256 amount)",
   "function exit()",
+  "function requestWithdrawal()",
+  "function revoke(address sessionKey)",
   "function fundHouse(uint256 amount)",
   "function withdrawHouse(address to,uint256 amount)",
   "function setFeeBps(uint16 bps)",
@@ -43,19 +44,19 @@ const abi = viem.parseAbi([
   "function closePool(bytes32 eventId)",
   "function withdrawFees()",
   `function releaseStale((bytes32 id,${RECORD} trade)[] items)`,
-  "function players(address) view returns (uint96 balance,uint48 openStakeUnits,uint48 openLiabilityUnits,uint32 epoch,uint32 lastOpenAt,uint32 day,int64 dayLossUnits)",
+  "function players(address) view returns (uint96 balance,uint48 openStakeUnits,uint48 openLiabilityUnits,uint32 epoch,uint32 lastOpenAt,uint32 day,int64 dayLossUnits,uint32 withdrawableAt)",
   "function treasury() view returns (uint128)",
   "function pools(bytes32) view returns (uint64 freeUnits,uint64 lockedUnits,uint64 feeUnits,uint32 openTrades,bool open)",
   "function state() view returns (uint128 fees,uint40 lastOperatorAt,uint16 feeBps,bool paused)",
-  "function modules(uint32) view returns (address impl,bytes32 codehash,bool open)",
+  "function modules(uint32) view returns (address impl,bool open,uint16 maxPriceX100,bytes32 codehash)",
   "function permissions(address,address) view returns (uint96 balanceCap,uint32 validUntil,uint64 perTradeMaxUnits,uint64 dailyLossUnits)",
   `event TradeOpened(bytes32 indexed id,address indexed wallet,bytes32 indexed eventId,address sessionKey,${RECORD} trade)`,
   "event OrderRejected(bytes32 indexed id,address indexed wallet,bytes32 indexed eventId,uint256 index,uint8 why,uint16 code)",
-  "event TradeSettled(bytes32 indexed id,address indexed wallet,bytes32 indexed eventId,uint8 outcome,uint256 returned,uint256 fee)",
+  "event TradeSettled(bytes32 indexed id,address indexed wallet,bytes32 indexed eventId,uint32 refundPpm,uint32 sharePpm,bytes32 reason,uint256 returned,uint256 fee)",
   "event TradeVoided(bytes32 indexed id,address indexed wallet,bytes32 indexed eventId,bytes32 reason,uint256 returned)",
   "event StaleReleased(bytes32 indexed id,address indexed wallet,bytes32 indexed eventId,uint256 released)",
-  `function openTrades((${ORDER} order,bytes signature,uint16 priceX100,uint16 feeBps,uint256[] entry)[] fills,${SIGNED_READING}[] readings)`,
-  `function settleTrades((bytes32 id,${RECORD} trade,uint256[] evidence)[] items,${SIGNED_READING}[] readings)`,
+  `function openTrades((${ORDER} order,bytes signature,uint16 priceX100,uint16 feeBps,uint256[] entry,bytes witness)[] fills,${SIGNED_READING}[] readings)`,
+  `function settleTrades((bytes32 id,${RECORD} trade,uint256[] evidence,bytes witness)[] items,${SIGNED_READING}[] readings)`,
   `function voidTrades((bytes32 id,${RECORD} trade,bytes32 reason)[] items)`,
 ]);
 const erc20 = viem.parseAbi(["function balanceOf(address) view returns (uint256)", "function approve(address,uint256) returns (bool)", "function transfer(address,uint256) returns (bool)"]);
@@ -77,11 +78,12 @@ const send = async (who, fn, args, to = VAULT, a = abi) => {
   }
   return r;
 };
-const fails0 = viem.parseAbi(["error PoolBusy()", "error InsufficientPool()", "error NotAllocator()"]);
+const fails0 = viem.parseAbi(["error PoolBusy()", "error InsufficientPool()", "error NotAllocator()", "error WithdrawalNotReady(uint256 at)"]);
 const refuses = async (who, fn, args, pattern) => {
   try { await pub.simulateContract({ address: VAULT, abi: [...abi, ...fails0], functionName: fn, args, account: acct[who] ?? who }); return false; } catch (e) { return pattern.test([e.cause?.data?.errorName, e.shortMessage, e.message].join(" ")); }
 };
-const events = r => viem.parseEventLogs({ abi, logs: r.logs }).map(e => `${e.eventName}${e.eventName === "TradeVoided" ? ` ${viem.hexToString(e.args.reason, { size: 32 }).replace(/\0+$/, "")}` : ""}`);
+const reasonOf = e => viem.hexToString(e.args.reason, { size: 32 }).replace(/\0+$/, "");
+const events = r => viem.parseEventLogs({ abi, logs: r.logs }).map(e => `${e.eventName}${(e.eventName === "TradeVoided" || e.eventName === "TradeSettled") && reasonOf(e) ? ` ${reasonOf(e)}` : ""}`);
 const usd = v => (Number(v) / 1e18).toFixed(2);
 const CENT = 10n ** 16n;
 let fails = 0;
@@ -103,8 +105,10 @@ const pool = async e => pub.readContract({ address: VAULT, abi, functionName: "p
 
 (async () => {
   const now = Number((await pub.getBlock()).timestamp);
-  const [impl] = await pub.readContract({ address: VAULT, abi, functionName: "modules", args: [1] });
-  check("module 1 is the UpDownModule deployed for the launch vault", impl.toLowerCase() === MODULE_1.toLowerCase(), impl);
+  const [impl, open1, ceiling1] = await pub.readContract({ address: VAULT, abi, functionName: "modules", args: [1] });
+  const caps = viem.parseAbi(["function maxLateCap() view returns (uint32)", "function maxEntryLagCap() view returns (uint32)"]);
+  const [lateCap, lagCap] = await Promise.all(["maxLateCap", "maxEntryLagCap"].map(f => pub.readContract({ address: impl, abi: caps, functionName: f })));
+  check("module 1 is v1's own UpDownModule: open, price ceiling 10.00x, caps 20 s late and 3 readings", open1 && ceiling1 === 1000 && lateCap === 20 && lagCap === 3, `${impl} ${open1} ${ceiling1} ${lateCap} ${lagCap}`);
 
   console.log("Kernel account");
   const entryPoint = getEntryPoint("0.7");
@@ -165,7 +169,7 @@ const pool = async e => pub.readContract({ address: VAULT, abi, functionName: "p
   const signReading = async (eventId, r) => ({ eventId, reading: r, signature: await acct.oracle.signTypedData({ domain, types: { EventReading: types.EventReading, Reading: types.Reading }, primaryType: "EventReading", message: { eventId, reading: r } }) });
   const terms = q => viem.encodeAbiParameters([{ type: "uint32" }, { type: "uint64" }, { type: "uint32" }, { type: "uint32" }], [15, BigInt(q), 3, 3]); // F1: 15 s, lag 3, 3 s late
   const order = (eventId, marketId, side, stake, nonce, q = 1) => ({ wallet: kernel.address, module: 1, eventId, marketId, side, stake, minPriceX100: 150, maxFeeBps: 100, terms: terms(q), nonce: BigInt(nonce), deadline: BigInt(now + 3600) });
-  const fill = async (o, price, entry = 0) => ({ order: o, signature: await acct.session.signTypedData({ domain, types: { Order: types.Order }, primaryType: "Order", message: o }), priceX100: price, feeBps: 100, entry: [BigInt(entry)] });
+  const fill = async (o, price, entry = 0) => ({ order: o, signature: await acct.session.signTypedData({ domain, types: { Order: types.Order }, primaryType: "Order", message: o }), priceX100: price, feeBps: 100, entry: [BigInt(entry)], witness: "0x" });
   const sendV = async (fn, args) => { const hash = await wallet(acct.operator).writeContract({ address: VAULT, abi, functionName: fn, args }); const r = await pub.waitForTransactionReceipt({ hash }); if (r.status !== "success") throw new Error(`${fn} reverted`); return r; };
 
   // One batch: an A trade on A's reading, a B trade on B's reading, and three orders the vault must refuse.
@@ -192,7 +196,7 @@ const pool = async e => pub.readContract({ address: VAULT, abi, functionName: "p
     await signReading(raceB, reading(marketB, 5, 1014, 900)), await signReading(raceB, reading(marketB, 6, 1016, 950)),
   ];
   const before = (await pub.readContract({ address: VAULT, abi, functionName: "players", args: [kernel.address] }))[0];
-  const r3 = await sendV("settleTrades", [[{ id: cA.id, trade: cA.trade, evidence: [0n, 1n] }, { id: cB.id, trade: cB.trade, evidence: [2n, 3n] }], ev]);
+  const r3 = await sendV("settleTrades", [[{ id: cA.id, trade: cA.trade, evidence: [0n, 1n], witness: "0x" }, { id: cB.id, trade: cB.trade, evidence: [2n, 3n], witness: "0x" }], ev]);
   const after = (await pub.readContract({ address: VAULT, abi, functionName: "players", args: [kernel.address] }))[0];
   check("A's win pays $9.40 from A's pool; B's loss stays in B's pool", events(r3).filter(x => x === "TradeSettled").length === 2 && after - before === 940n * CENT, `balance $${usd(before)} -> $${usd(after)}`);
   const [aFree2, aLocked2, aFees2] = await pool(raceA), [bFree2, bLocked2, bFees2] = await pool(raceB);
@@ -208,8 +212,8 @@ const pool = async e => pub.readContract({ address: VAULT, abi, functionName: "p
   const v2 = await fill(order(raceB, marketB, 0, 2n * 10n ** 18n, 7, 19), 175);
   const c3 = viem.parseEventLogs({ abi, logs: (await sendV("openTrades", [[v2], [entry3]])).logs }).find(e => e.eventName === "TradeOpened").args;
   const l1 = await signReading(raceB, reading(marketB, 21, 3010, 700)), l2 = await signReading(raceB, reading(marketB, 22, 3020, 900)); // 5 s past 3015 > 3 s
-  const r7 = await sendV("settleTrades", [[{ id: c3.id, trade: c3.trade, evidence: [0n, 1n] }], [l1, l2]]);
-  check("a late settle reading is a proven late_tick void", events(r7).includes("TradeVoided late_tick"));
+  const r7 = await sendV("settleTrades", [[{ id: c3.id, trade: c3.trade, evidence: [0n, 1n], witness: "0x" }], [l1, l2]]);
+  check("a late settle reading is a proven late_tick refund (stake and fee back)", events(r7).includes("TradeSettled late_tick"));
 
   console.log("Pool moves");
   await send("allocator", "fundPool", [raceB, 100n * 10n ** 18n]);
@@ -217,6 +221,18 @@ const pool = async e => pub.readContract({ address: VAULT, abi, functionName: "p
   const [aFree3,, aFees3] = await pool(raceA);
   const [fees3] = await pub.readContract({ address: VAULT, abi, functionName: "state" });
   check("top up B, sweep $100 of A's free money; A's fees move to the fee balance", aFree3 === aFree2 - 10_000n && aFees3 === 0n && fees3 === 5n * CENT, `A free ${aFree3}c, fee balance $${usd(fees3)}`);
+
+  console.log("The wallet's own withdrawal waits 10 minutes (the wallet delay)");
+  await send(kernelSigner, "requestWithdrawal", []);
+  const requested = (await pub.readContract({ address: VAULT, abi, functionName: "players", args: [kernel.address] }))[7];
+  const tooSoon = await refuses(kernel.address, "withdraw", [kernel.address, 10n ** 18n], /WithdrawalNotReady/);
+  await rpc("evm_increaseTime", [601]);
+  await rpc("evm_mine", []);
+  const usdtBefore = await pub.readContract({ address: USDT, abi: erc20, functionName: "balanceOf", args: [kernel.address] });
+  await send(kernelSigner, "withdraw", [kernel.address, 10n ** 18n]);
+  const usdtAfter = await pub.readContract({ address: USDT, abi: erc20, functionName: "balanceOf", args: [kernel.address] });
+  const cleared = (await pub.readContract({ address: VAULT, abi, functionName: "players", args: [kernel.address] }))[7];
+  check("the Kernel account asks, is refused before the wait, and is paid $1 after it; the request is used up", requested > 0 && tooSoon && usdtAfter - usdtBefore === 10n ** 18n && cleared === 0, `requested ${requested}, refused early ${tooSoon}, paid $${usd(usdtAfter - usdtBefore)}`);
 
   console.log("The operator goes silent with a trade open in race A: exit, then release");
   const entry4 = await signReading(raceA, reading(marketA, 30, 4000, 100));
@@ -233,6 +249,12 @@ const pool = async e => pub.readContract({ address: VAULT, abi, functionName: "p
   check("the handed-back trade keeps its lock in race A until released; A cannot close", aLocked4 === 178n && aTrades4 === 1 && (await refuses("allocator", "closePool", [raceA], /PoolBusy/)));
   const r8 = await send("admin", "releaseStale", [[{ id: c4.id, trade: c4.trade }]]);
   check("anyone releases it back into A's pool", events(r8).includes("StaleReleased"));
+
+  console.log("The wallet revokes its session key: it ends 10 minutes later");
+  await send(kernelSigner, "revoke", [acct.session.address]);
+  const nowS = Number((await pub.getBlock()).timestamp);
+  const [, until] = await pub.readContract({ address: VAULT, abi, functionName: "permissions", args: [kernel.address, acct.session.address] });
+  check("the session key's permission now ends within the wallet delay", until > nowS && until <= nowS + 600, `ends ${until - nowS} s from now`);
 
   console.log("Close both pools, sweep fees, empty the vault");
   await send("allocator", "closePool", [raceA]);

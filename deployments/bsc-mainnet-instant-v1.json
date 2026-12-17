@@ -1,0 +1,83 @@
+{
+  "network": "BSC mainnet",
+  "chainId": 56,
+  "version": "InstantVault v1, one pool per event (EIP-712 domain InstantVault version 1), with the wallet delay, graded results (D1) and fee-proportional refunds; module 1 (UpDownModule) and module 2 (TimedUpDownModule)",
+  "deployedAt": "2026-12-17T04:41:26Z",
+  "sourceCommit": "working tree on 9a4bf3d, not yet committed (the same source as the testnet vault deployed the same day, deployments/bsc-testnet-instant-v1-2026-12-17.json); pin the commit here once it is",
+  "compiler": "solc 0.8.28 (v0.8.28+commit.7893614a), via_ir, optimizer 800 runs, evm cancun",
+  "deployedWith": "script/deploy-mainnet.sh by the owner, from the mainnet deployer keystore; total 7,362,258 gas at 0.05 gwei (0.000368 BNB)",
+  "gates": "No independent audit (owner, 17 December 2026: deploy on these checks). Passed the same day: test/fork/run.sh (21 of 21, a real Kernel 0.3.1 account on a copy of BSC mainnet), Slither 0.11.6 (no high-impact findings; every finding intended), forge test (323 of 323), and the venue end to end on BSC testnet (50 of 50)",
+  "deployer": "0x1C0d1082ebcF10DC47030EbD7789cb3167a3f3E6",
+  "contracts": {
+    "UpDownModule": {
+      "address": "0x466B3015453fD7c22d3e30F102d9Be4F5b3DCb95",
+      "creationTx": "0x02a13dddcede79172f218e4994867c03dbfc206e6db8f6f8032766e0e2973408",
+      "block": 139811008,
+      "gasUsed": 855045,
+      "runtimeBytes": 3701,
+      "codehash": "0xb8ad800b7f8f5e09d26683c35228c11b07a9bb4d5d5b630e4093f5b6dff279b3",
+      "caps": {
+        "maxLateSeconds": 20,
+        "maxEntryLagReadings": 3
+      },
+      "note": "Module 1. The same code hash as module 1 of the current testnet vault",
+      "bscscan": "verified, exact match, 2026-12-17 (Standard-Json-Input, deployments/bscscan-verify/mainnet-v1/): https://bscscan.com/address/0x466B3015453fD7c22d3e30F102d9Be4F5b3DCb95#code"
+    },
+    "TimedUpDownModule": {
+      "address": "0xc3a24F3F62e03AE777942F628A31Bb104517AFeD",
+      "creationTx": "0x1846a1a18ece6d75beb6b0615c246abdd79f3f98bb919f1b88c97c55c17d9f58",
+      "block": 139811012,
+      "gasUsed": 927712,
+      "runtimeBytes": 4037,
+      "codehash": "0x3df40c754d1e124949ca783498de4eedcbf9468627940ab7939e47ad2f652062",
+      "caps": {
+        "maxLateSeconds": 20,
+        "maxEntryWaitSeconds": 30
+      },
+      "note": "Module 2. The same code hash as module 2 of the current testnet vault",
+      "bscscan": "verified, exact match, 2026-12-17 (Standard-Json-Input, deployments/bscscan-verify/mainnet-v1/): https://bscscan.com/address/0xc3a24F3F62e03AE777942F628A31Bb104517AFeD#code"
+    },
+    "InstantVault": {
+      "address": "0x2616C53C3205691e70EBB8f3681ca81ef316B574",
+      "creationTx": "0x342fbb2cf082b0e06abd428dd2a4a989d40bdf0cf25784219db96451fd423db3",
+      "block": 139811016,
+      "gasUsed": 5579501,
+      "runtimeBytes": 24222,
+      "codehash": "0x8c6294a4913205010aab8d49382fc690e43f671d0f1936454e6eb69460d30837",
+      "domainSeparator": "0xb0b6b5d847388cb04a00c0046dc69f27d26b9b32e377be45c8d6de6550a69001",
+      "modules": {
+        "1": "UpDownModule below, open, price ceiling 10.00x",
+        "2": "TimedUpDownModule below, open, price ceiling 10.00x"
+      },
+      "bscscan": "verified, exact match, 2026-12-17 (Standard-Json-Input, deployments/bscscan-verify/mainnet-v1/): https://bscscan.com/address/0x2616C53C3205691e70EBB8f3681ca81ef316B574#code"
+    }
+  },
+  "token": {
+    "address": "0x55d398326f99059fF775485246999027B3197955",
+    "note": "BSC-USD (18 decimals); the vault's unit is one cent, 1e16"
+  },
+  "roles": {
+    "admin": "0xDc95Dc3021A82C0635d9AB6A55aF41c80A20C380",
+    "adminNote": "The owner's Safe 1.5.0, 1 of 1 (signer 0x4169bbA359CAD71506C0612AB9337cb62B001A7C)",
+    "operator": "0x7B5775945BcAf2F84Bd7bc333B6C8312e56dfEEb",
+    "oracle": "0x61A2d2c933A9d83BA359F7865D9190460521Dff5",
+    "operatorNote": "The launch vault's operator and oracle keys: crisp-trading's processes holding them stop before crisp-instant chain/'s start",
+    "guardian": "0xBBA88c958C2cd3f712E23c5c42B5caA0D4b1addE",
+    "allocator": "0x60213Dd8B44b738fdd75811bCF6247358aAdfdE9",
+    "allocatorNote": "Its own key, made 17 December 2026 (script/new-allocator.sh bsc-mainnet)",
+    "feeRecipient": "0x7798b861a4bB778E940BB62F10A4AeeDDce61033"
+  },
+  "settings": {
+    "unit": "1e16 (one cent)",
+    "feeLimitBps": 500,
+    "feeBpsAtDeploy": 0,
+    "feeRoundsUp": false,
+    "silenceSeconds": 21600,
+    "dayOffsetSeconds": 28800,
+    "keyChangeDelay": 86400,
+    "moduleGasLimit": 200000,
+    "walletDelaySeconds": 600
+  },
+  "checkedAfter": "Read back from the chain on 17 December 2026: every role and setting above, no pending admin, modules 1 and 2 open with their ceilings and caps and no module 3, the domain separator for InstantVault / 1 / 56 / this vault, treasury 0, fees 0, fee 0 bps, not paused; each contract's creation code equal to the local build",
+  "next": "Nothing uses it yet. At the cutover: the Safe sets the fee (setFeeBps 100) and funds the treasury (fundHouse); chain/'s operator, oracle and allocator start once crisp-trading's operator and oracle have stopped; the allocator needs BNB for gas"
+}

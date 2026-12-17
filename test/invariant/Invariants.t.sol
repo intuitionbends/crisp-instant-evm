@@ -37,11 +37,11 @@ contract InvariantsTest is Test {
                 feeRoundsUp: false,
                 silenceSeconds: 6 hours,
                 dayOffsetSeconds: 8 hours,
-                maxPriceX100: 500,
                 keyChangeDelay: 24 hours,
-                moduleGasLimit: 200_000
+                moduleGasLimit: 200_000,
+                walletDelaySeconds: 10 minutes
             }),
-            _modules()
+            _inits(_modules())
         );
         handler = new Handler(vault, usdt, [admin, operator, guardian, allocator, feeRecipient], oracleKey, events);
 
@@ -62,6 +62,13 @@ contract InvariantsTest is Test {
     }
 
     /// Module 1, the line game, and module 2, a toy that answers whatever its evidence says.
+    function _inits(address[] memory m) internal pure returns (InstantVault.ModuleInit[] memory inits) {
+        inits = new InstantVault.ModuleInit[](m.length);
+        for (uint256 i; i < m.length; ++i) {
+            inits[i] = InstantVault.ModuleInit({impl: m[i], maxPriceX100: 500});
+        }
+    }
+
     function _modules() internal returns (address[] memory m) {
         m = new address[](2);
         m[0] = address(new UpDownModule(120, 10));
@@ -71,7 +78,7 @@ contract InvariantsTest is Test {
     function _sums() internal view returns (uint256 balances, uint256 open, uint256 liab) {
         for (uint256 i; i < handler.actorCount(); ++i) {
             address a = handler.actors(i);
-            (uint96 f, uint48 s, uint48 l,,,,) = vault.players(a);
+            (uint96 f, uint48 s, uint48 l,,,,,) = vault.players(a);
             balances += f;
             open += uint256(s) * vault.unit();
             liab += uint256(l) * vault.unit();
@@ -121,7 +128,7 @@ contract InvariantsTest is Test {
     function invariant_matchesShadowLedger() public view {
         for (uint256 i; i < handler.actorCount(); ++i) {
             address a = handler.actors(i);
-            (uint96 f, uint48 s, uint48 l,,,,) = vault.players(a);
+            (uint96 f, uint48 s, uint48 l,,,,,) = vault.players(a);
             assertEq(f, handler.shadowBalance(a), "balance");
             assertEq(uint256(s) * vault.unit(), handler.shadowOpen(a), "open stake");
             assertEq(uint256(l) * vault.unit(), handler.shadowLiability(a), "liability");
@@ -167,7 +174,7 @@ contract InvariantsTest is Test {
         uint256 today = vault.today();
         int256 limit = int256(handler.DAILY_LIMIT() / vault.unit());
         for (uint256 i; i < handler.actorCount(); ++i) {
-            (, uint48 open,,,, uint32 day, int64 loss) = vault.players(handler.actors(i));
+            (, uint48 open,,,, uint32 day, int64 loss,) = vault.players(handler.actors(i));
             int256 lossToday = day == today ? int256(loss) : int256(0);
             assertLe(lossToday + int256(uint256(open)), limit);
         }
@@ -207,7 +214,7 @@ contract InvariantsTest is Test {
     }
 
     function afterInvariant() external view {
-        string[33] memory names = [
+        string[37] memory names = [
             "deposit",
             "open",
             "openToy",
@@ -216,8 +223,11 @@ contract InvariantsTest is Test {
             "openPoolShort",
             "settle",
             "settleVoid",
+            "settlePartial",
             "void",
             "withdraw",
+            "withdrawByWallet",
+            "requestWithdrawal",
             "exit",
             "releaseStale",
             "settleStale",
@@ -234,6 +244,7 @@ contract InvariantsTest is Test {
             "poolClose",
             "poolCloseRefused",
             "attackWithdraw",
+            "attackEarlyWithdraw",
             "attackWithdrawHouse",
             "attackAllocator",
             "attackCrossEvent",

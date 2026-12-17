@@ -149,6 +149,10 @@ contract ReentrantPlayer {
         HookToken(token).approve(spender, type(uint256).max);
     }
 
+    function requestWithdrawal() external {
+        vault.requestWithdrawal();
+    }
+
     function withdraw(uint256 amount) external {
         vault.withdraw(address(this), amount);
     }

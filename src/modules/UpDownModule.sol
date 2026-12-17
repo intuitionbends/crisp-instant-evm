@@ -29,6 +29,8 @@ contract UpDownModule is IRuleModule {
     /// @notice The void reason of a trade whose first reading at or after its settle time came later than it signed
     ///         for.
     bytes32 public constant LATE_TICK = "late_tick";
+    /// @notice The refund reason of a trade whose line ended where it began.
+    bytes32 public constant TIE = "tie";
 
     /// @notice The most a player may sign for: seconds a settle reading may be late, and readings an entry may lag.
     uint32 public immutable maxLateCap;
@@ -40,7 +42,7 @@ contract UpDownModule is IRuleModule {
     }
 
     /// @inheritdoc IRuleModule
-    function open(bytes32, uint8 side, bytes calldata terms, Reading[] calldata entry)
+    function open(bytes32, uint8 side, bytes calldata terms, uint16, Reading[] calldata entry, bytes calldata)
         external
         view
         returns (bytes32 state, uint16 refusal)
@@ -64,23 +66,25 @@ contract UpDownModule is IRuleModule {
     /// @dev Evidence is two readings with consecutive `seq`, the first before the settle time and the second at or
     ///      after it, the first not before the entry reading. The oracle signs one reading per `seq`, so nothing
     ///      lies between them: the second is the first at or after the settle time.
-    function decide(bytes32, uint8 side, bytes32 state, Reading[] calldata evidence)
+    function decide(bytes32, address, bytes32, uint8 side, bytes32 state, uint16, Reading[] calldata evidence, bytes calldata)
         external
         pure
-        returns (Outcome, bytes32, uint16)
+        returns (uint32, uint32, bytes32, uint16)
     {
         (int64 entryLine, uint64 entrySeq, int64 settleAt, uint32 maxLate) = unpack(state);
-        if (evidence.length != 2) return (Outcome.NotYet, 0, EVIDENCE_COUNT);
+        if (evidence.length != 2) return (0, 0, 0, EVIDENCE_COUNT);
         Reading calldata p = evidence[0];
         Reading calldata q = evidence[1];
         if (p.seq == type(uint64).max || q.seq != p.seq + 1 || p.seq < entrySeq) {
-            return (Outcome.NotYet, 0, NOT_CONSECUTIVE);
+            return (0, 0, 0, NOT_CONSECUTIVE);
         }
-        if (!(p.clock < settleAt && q.clock >= settleAt)) return (Outcome.NotYet, 0, NOT_FIRST_AT_OR_AFTER);
-        if (int256(q.clock) - int256(settleAt) > int256(uint256(maxLate))) return (Outcome.Void, LATE_TICK, 0);
+        if (!(p.clock < settleAt && q.clock >= settleAt)) return (0, 0, 0, NOT_FIRST_AT_OR_AFTER);
+        if (int256(q.clock) - int256(settleAt) > int256(uint256(maxLate))) return (1_000_000, 0, LATE_TICK, 0);
         (bool lineOk, int64 settleLine) = readLine(q.line);
-        if (!lineOk) return (Outcome.NotYet, 0, BAD_LINE);
-        return (outcome(side, entryLine, settleLine), 0, 0);
+        if (!lineOk) return (0, 0, 0, BAD_LINE);
+        Outcome o = outcome(side, entryLine, settleLine);
+        if (o == Outcome.Tied) return (1_000_000, 0, TIE, 0); // the whole stake back, fee included
+        return (0, o == Outcome.Won ? 1_000_000 : 0, 0, 0);
     }
 
     /// @notice `rules::outcome` restated: Up wins if the line rose, Down if it fell, unchanged is a tie.

@@ -19,7 +19,9 @@ contract can move a player's money to v1 directly, by design: a balance only eve
 
 1. The gates in AUDIT.md, "Before the v1 mainnet deploy": an independent audit covering v1; Slither on v1; the
    integration built (INTEGRATION-V1.md) and its full testnet run against the v1 testnet vault, with two events open.
-2. **Keys.** v1 keeps the launch vault's operator, oracle and guardian keys (the same addresses, so crisp-trading's
+2. **Keys.** (Superseded by crisp-instant `docs/venue-design.md`, if the owner agrees: v1 gets fresh operator and
+   oracle keys, because the old operator keeps draining the launch vault while the new one runs v1, and one address with
+   two senders would collide on nonces.) As first planned: v1 keeps the launch vault's operator, oracle and guardian keys (the same addresses, so crisp-trading's
    key handling does not change) and its fee recipient. The **allocator** is a new key, made in the owner's terminal
    as the other role keys were, never the operator's or the oracle's (the vault refuses that).
 3. **Rehearsal on a copy of mainnet.** Run the whole migration below on `anvil --fork-url <BSC mainnet>` first, with

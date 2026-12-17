@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {Base} from "./utils/Base.sol";
 import {InstantVault} from "../src/InstantVault.sol";
 import {Reading, Outcome} from "../src/RuleModule.sol";
+import {asOutcome} from "./utils/ModuleMocks.sol";
 import {UpDownModule} from "../src/modules/UpDownModule.sol";
 import {
     ToyModule,
@@ -59,8 +60,9 @@ abstract contract ModuleBase is Base {
         view
         returns (InstantVault.TradeRecord memory rec)
     {
-        (,,, uint32 epoch,,,) = vault.players(alice);
+        (,,, uint32 epoch,,,,) = vault.players(alice);
         rec.wallet = alice;
+        rec.sessionKey = aliceSession;
         rec.module = module;
         rec.eventId = EVENT;
         rec.marketId = TOY_MATCH;
@@ -88,7 +90,7 @@ abstract contract ModuleBase is Base {
     function _settleToy(Opened memory c, bytes32 data) internal {
         InstantVault.SignedReading memory r = _signedData(TOY_MATCH, seq++, 1, data);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0), witness: ""});
         vm.prank(operator);
         vault.settleTrades(items, _one(r));
     }
@@ -96,7 +98,7 @@ abstract contract ModuleBase is Base {
     function _expectSettleToyRefused(Opened memory c, InstantVault.Refusal why, uint16 code) internal {
         InstantVault.SignedReading memory r = _signedData(TOY_MATCH, seq++, 1, bytes32(0));
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0), witness: ""});
         vm.prank(operator);
         vm.expectRevert(abi.encodeWithSelector(InstantVault.SettleRefused.selector, 0, why, code));
         vault.settleTrades(items, _one(r));
@@ -116,13 +118,13 @@ contract RegistryTest is ModuleBase {
 
     function _propose(uint32 id, address impl) internal {
         vm.prank(admin);
-        vault.proposeModule(id, impl);
+        vault.proposeModule(id, impl, PRICE_CAP);
     }
 
     function test_proposeThenAddAfterTheDelay() public {
         uint256 t = vm.getBlockTimestamp();
         vm.expectEmit(true, false, false, true, address(vault));
-        emit InstantVault.ModuleProposed(2, address(toy), address(toy).codehash, uint64(t + 24 hours));
+        emit InstantVault.ModuleProposed(2, address(toy), address(toy).codehash, uint64(t + 24 hours), PRICE_CAP);
         _propose(2, address(toy));
         vm.warp(t + 24 hours - 1);
         vm.prank(admin);
@@ -130,10 +132,10 @@ contract RegistryTest is ModuleBase {
         vault.addModule(2);
         vm.warp(t + 24 hours);
         vm.expectEmit(true, false, false, true, address(vault));
-        emit InstantVault.ModuleAdded(2, address(toy), address(toy).codehash);
+        emit InstantVault.ModuleAdded(2, address(toy), address(toy).codehash, PRICE_CAP);
         vm.prank(admin);
         vault.addModule(2);
-        (address impl, bytes32 codehash, bool open) = vault.modules(2);
+        (address impl, bool open,, bytes32 codehash) = vault.modules(2);
         assertEq(impl, address(toy));
         assertEq(codehash, address(toy).codehash);
         assertTrue(open);
@@ -148,7 +150,7 @@ contract RegistryTest is ModuleBase {
         for (uint256 k; k < 3; ++k) {
             vm.startPrank(who[k]);
             vm.expectRevert(InstantVault.NotAdmin.selector);
-            vault.proposeModule(2, address(toy));
+            vault.proposeModule(2, address(toy), PRICE_CAP);
             vm.expectRevert(InstantVault.NotAdmin.selector);
             vault.addModule(2);
             vm.expectRevert(InstantVault.NotAdmin.selector);
@@ -162,11 +164,11 @@ contract RegistryTest is ModuleBase {
     function test_revert_badProposals() public {
         vm.startPrank(admin);
         vm.expectRevert(InstantVault.ModuleExists.selector);
-        vault.proposeModule(0, address(toy)); // id 0 is never a module
+        vault.proposeModule(0, address(toy), PRICE_CAP); // id 0 is never a module
         vm.expectRevert(InstantVault.ModuleExists.selector);
-        vault.proposeModule(1, address(toy)); // module 1 is taken, and never replaced
+        vault.proposeModule(1, address(toy), PRICE_CAP); // module 1 is taken, and never replaced
         vm.expectRevert(InstantVault.BadModule.selector);
-        vault.proposeModule(2, makeAddr("no code"));
+        vault.proposeModule(2, makeAddr("no code"), PRICE_CAP);
         vm.stopPrank();
     }
 
@@ -178,7 +180,7 @@ contract RegistryTest is ModuleBase {
         address another = address(new ToyModule());
         vm.prank(admin);
         vm.expectRevert(InstantVault.ModuleExists.selector);
-        vault.proposeModule(2, another);
+        vault.proposeModule(2, another, PRICE_CAP);
     }
 
     function test_cancel() public {
@@ -249,7 +251,7 @@ contract RegistryTest is ModuleBase {
         emit InstantVault.ModuleReopened(UPDOWN);
         vm.prank(admin);
         vault.reopenModule(UPDOWN);
-        (,, bool open) = vault.modules(UPDOWN);
+        (, bool open,,) = vault.modules(UPDOWN);
         assertTrue(open);
         _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
     }
@@ -314,7 +316,7 @@ contract RegistryTest is ModuleBase {
         address[] memory m = new address[](1);
         m[0] = makeAddr("no code");
         vm.expectRevert(InstantVault.BadModule.selector);
-        new InstantVault(_config(), m);
+        new InstantVault(_config(), _inits(m));
     }
 }
 
@@ -346,7 +348,7 @@ contract ScopeTest is ModuleBase {
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
         c.rec.module = 2;
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0), witness: ""});
         InstantVault.SignedReading memory r = _reading(MARKET, seq, 630, 0);
         vm.prank(operator);
         vm.expectRevert(
@@ -359,7 +361,7 @@ contract ScopeTest is ModuleBase {
         Opened memory c = _openUnder(2, 0, 1 * USDT, toy.STATE());
         InstantVault.SignedReading memory r = _reading(MARKET, seq, 1, 0); // module 1's market, not the toy's
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0), witness: ""});
         vm.prank(operator);
         vm.expectRevert(
             abi.encodeWithSelector(InstantVault.SettleRefused.selector, 0, InstantVault.Refusal.WrongMarket, 0)
@@ -388,7 +390,7 @@ contract ScopeTest is ModuleBase {
         _settleToy(lv, bytes32(uint256(2))); // tied
         Opened memory v = _openUnder(2, 3, 1 * USDT, toy.STATE());
         vm.expectEmit(true, true, true, true, address(vault));
-        emit InstantVault.TradeVoided(v.id, alice, EVENT, toy.TOY_VOID(), 1 * USDT);
+        emit InstantVault.TradeSettled(v.id, alice, EVENT, 1_000_000, 0, toy.TOY_VOID(), 1 * USDT, 0);
         _settleToy(v, bytes32(uint256(3))); // void, proven by the module
         // +0.90 on the win, -1 on the loss, nothing on tied and void.
         assertEq(_balance(alice), 100 * USDT - 10 * CENT);
@@ -418,11 +420,12 @@ contract HostileModuleTest is ModuleBase {
     uint32 constant ALWAYS_WIN = 7;
     uint32 constant DECIDE_REVERTS = 8;
     uint32 constant NEVER_DECIDES = 9;
-    uint32 constant VOID_NO_LABEL = 10;
-    uint32 constant OUTCOME_OUT_OF_RANGE = 11;
+    uint32 constant VOID_NO_LABEL = 10; // a refund with no reason
+    uint32 constant SHARE_ABOVE_WHOLE = 11; // paid more than the whole maximum
+    uint32 constant REFUND_ABOVE_WHOLE = 12; // refunded more than the whole stake
 
     function _modules() internal override returns (address[] memory m) {
-        m = new address[](11);
+        m = new address[](12);
         m[0] = address(updown);
         m[1] = address(new RevertingModule());
         m[2] = address(new GasBurnModule());
@@ -434,6 +437,7 @@ contract HostileModuleTest is ModuleBase {
         m[8] = address(new NeverDecidesModule());
         m[9] = address(new MalformedModule(2));
         m[10] = address(new MalformedModule(3));
+        m[11] = address(new MalformedModule(4));
     }
 
     function setUp() public override {
@@ -502,14 +506,17 @@ contract HostileModuleTest is ModuleBase {
         _expectSettleToyRefused(a, InstantVault.Refusal.ModuleFailed, 0);
         Opened memory b = _openUnder(NEVER_DECIDES, 0, 1 * USDT, bytes32(uint256(1)));
         _expectSettleToyRefused(b, InstantVault.Refusal.NotDecided, 42);
-        Opened memory c = _openUnder(VOID_NO_LABEL, 0, 1 * USDT, bytes32(uint256(4)));
+        Opened memory c = _openUnder(VOID_NO_LABEL, 0, 1 * USDT, bytes32(uint256(500_000)));
         _expectSettleToyRefused(c, InstantVault.Refusal.ModuleFailed, 0);
-        Opened memory d = _openUnder(OUTCOME_OUT_OF_RANGE, 0, 1 * USDT, bytes32(uint256(9)));
+        Opened memory d = _openUnder(REFUND_ABOVE_WHOLE, 0, 1 * USDT, bytes32(uint256(1_000_001)));
         _expectSettleToyRefused(d, InstantVault.Refusal.ModuleFailed, 0);
-        // The operator returns a and b; the player's exit returns c and d.
-        InstantVault.VoidItem[] memory v = new InstantVault.VoidItem[](2);
+        Opened memory e = _openUnder(SHARE_ABOVE_WHOLE, 0, 1 * USDT, bytes32(uint256(1)));
+        _expectSettleToyRefused(e, InstantVault.Refusal.ModuleFailed, 0);
+        // The operator returns a, b and e; the player's exit returns c and d.
+        InstantVault.VoidItem[] memory v = new InstantVault.VoidItem[](3);
         v[0] = InstantVault.VoidItem({id: a.id, trade: a.rec, reason: "module_broken"});
         v[1] = InstantVault.VoidItem({id: b.id, trade: b.rec, reason: "module_broken"});
+        v[2] = InstantVault.VoidItem({id: e.id, trade: e.rec, reason: "module_broken"});
         vm.prank(operator);
         vault.voidTrades(v);
         vm.warp(vm.getBlockTimestamp() + 6 hours);
@@ -549,7 +556,12 @@ contract UpDownModuleTest is Test {
     }
 
     function _open(uint8 side, bytes memory terms, Reading[] memory entry) internal view returns (bytes32, uint16) {
-        return updown.open(M, side, terms, entry);
+        return updown.open(M, side, terms, 190, entry, "");
+    }
+
+    function _decide(uint8 side, bytes32 st, Reading[] memory evidence) internal view returns (Outcome, bytes32, uint16) {
+        (uint32 refund, uint32 share, bytes32 reason, uint16 code) = updown.decide(bytes32(0), address(0), M, side, st, 190, evidence, "");
+        return (asOutcome(refund, share, reason, code), reason, code);
     }
 
     function test_openRefusals() public view {
@@ -588,20 +600,20 @@ contract UpDownModuleTest is Test {
 
     function test_decideRefusalsAndVoid() public view {
         bytes32 st = updown.pack(5, 100, 630, 3); // F1's 3 seconds
-        (Outcome o, bytes32 reason, uint16 code) = updown.decide(M, 0, st, _one(_r(101, 630, 9)));
+        (Outcome o, bytes32 reason, uint16 code) = _decide(0, st, _one(_r(101, 630, 9)));
         assertEq(code, updown.EVIDENCE_COUNT());
-        (o, reason, code) = updown.decide(M, 0, st, _two(_r(101, 629, 5), _r(103, 630, 9)));
+        (o, reason, code) = _decide(0, st, _two(_r(101, 629, 5), _r(103, 630, 9)));
         assertEq(code, updown.NOT_CONSECUTIVE());
-        (o, reason, code) = updown.decide(M, 0, st, _two(_r(type(uint64).max, 629, 5), _r(0, 630, 9)));
+        (o, reason, code) = _decide(0, st, _two(_r(type(uint64).max, 629, 5), _r(0, 630, 9)));
         assertEq(code, updown.NOT_CONSECUTIVE());
-        (o, reason, code) = updown.decide(M, 0, st, _two(_r(98, 629, 5), _r(99, 630, 9)));
+        (o, reason, code) = _decide(0, st, _two(_r(98, 629, 5), _r(99, 630, 9)));
         assertEq(code, updown.NOT_CONSECUTIVE());
-        (o, reason, code) = updown.decide(M, 0, st, _two(_r(101, 630, 5), _r(102, 631, 9)));
+        (o, reason, code) = _decide(0, st, _two(_r(101, 630, 5), _r(102, 631, 9)));
         assertEq(code, updown.NOT_FIRST_AT_OR_AFTER());
-        (o, reason, code) = updown.decide(M, 0, st, _two(_r(101, 629, 5), _r(102, 634, 9)));
+        (o, reason, code) = _decide(0, st, _two(_r(101, 629, 5), _r(102, 634, 9)));
         assertEq(uint8(o), uint8(Outcome.Void));
         assertEq(reason, updown.LATE_TICK());
-        (o, reason, code) = updown.decide(M, 0, st, _two(_r(101, 629, 5), _r(102, 633, 9)));
+        (o, reason, code) = _decide(0, st, _two(_r(101, 629, 5), _r(102, 633, 9)));
         assertEq(uint8(o), uint8(Outcome.Won));
         assertEq(code, 0);
     }

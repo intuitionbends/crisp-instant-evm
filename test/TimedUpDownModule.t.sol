@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {Base} from "./utils/Base.sol";
 import {InstantVault} from "../src/InstantVault.sol";
 import {Reading, Outcome} from "../src/RuleModule.sol";
+import {asOutcome} from "./utils/ModuleMocks.sol";
 import {TimedUpDownModule} from "../src/modules/TimedUpDownModule.sol";
 
 /// @notice Module 2 on its own: every refusal, the entry proven to be the first reading at or after the wait (and no
@@ -39,7 +40,12 @@ contract TimedUpDownModuleTest is Test {
     }
 
     function _open(uint8 side, bytes memory terms, Reading[] memory entry) internal view returns (bytes32, uint16) {
-        return timed.open(M, side, terms, entry);
+        return timed.open(M, side, terms, 190, entry, "");
+    }
+
+    function _decide(uint8 side, bytes32 st, Reading[] memory evidence) internal view returns (Outcome, bytes32, uint16) {
+        (uint32 refund, uint32 share, bytes32 reason, uint16 code) = timed.decide(bytes32(0), address(0), M, side, st, 190, evidence, "");
+        return (asOutcome(refund, share, reason, code), reason, code);
     }
 
     /// Quoted at seq 100, clock 1000; a 5 s wait starts the trade at 1005: the reading before is 1004, the entry 1005.
@@ -137,22 +143,22 @@ contract TimedUpDownModuleTest is Test {
 
     function test_decideAsModuleOne() public view {
         bytes32 st = timed.pack(9, 105, 1020, 3);
-        (Outcome o, bytes32 reason, uint16 code) = timed.decide(M, 0, st, _two(_r(118, 1019, 9), _r(120, 1020, 10)));
+        (Outcome o, bytes32 reason, uint16 code) = _decide(0, st, _two(_r(118, 1019, 9), _r(120, 1020, 10)));
         assertEq(code, timed.NOT_CONSECUTIVE());
-        (o, reason, code) = timed.decide(M, 0, st, _two(_r(104, 1004, 9), _r(105, 1020, 10)));
+        (o, reason, code) = _decide(0, st, _two(_r(104, 1004, 9), _r(105, 1020, 10)));
         assertEq(code, timed.NOT_CONSECUTIVE(), "evidence from before the entry");
-        (o, reason, code) = timed.decide(M, 0, st, _two(_r(119, 1020, 9), _r(120, 1021, 10)));
+        (o, reason, code) = _decide(0, st, _two(_r(119, 1020, 9), _r(120, 1021, 10)));
         assertEq(code, timed.NOT_FIRST_AT_OR_AFTER());
-        (o, reason, code) = timed.decide(M, 0, st, _two(_r(119, 1019, 9), _r(120, 1024, 10)));
+        (o, reason, code) = _decide(0, st, _two(_r(119, 1019, 9), _r(120, 1024, 10)));
         assertEq(uint8(o), uint8(Outcome.Void));
         assertEq(reason, timed.LATE_TICK());
-        (o, reason, code) = timed.decide(M, 0, st, _two(_r(119, 1019, 9), _r(120, 1023, 10)));
+        (o, reason, code) = _decide(0, st, _two(_r(119, 1019, 9), _r(120, 1023, 10)));
         assertEq(uint8(o), uint8(Outcome.Won));
-        (o, reason, code) = timed.decide(M, 1, st, _two(_r(119, 1019, 9), _r(120, 1020, 10)));
+        (o, reason, code) = _decide(1, st, _two(_r(119, 1019, 9), _r(120, 1020, 10)));
         assertEq(uint8(o), uint8(Outcome.Lost));
-        (o, reason, code) = timed.decide(M, 1, st, _two(_r(119, 1019, 9), _r(120, 1020, 9)));
+        (o, reason, code) = _decide(1, st, _two(_r(119, 1019, 9), _r(120, 1020, 9)));
         assertEq(uint8(o), uint8(Outcome.Tied));
-        (o, reason, code) = timed.decide(M, 0, st, _two(_r(119, 1019, 9), _r(120, 1020, 10)));
+        (o, reason, code) = _decide(0, st, _two(_r(119, 1019, 9), _r(120, 1020, 10)));
         assertEq(code, 0);
     }
 
@@ -187,7 +193,7 @@ contract TimedEntryVaultTest is Base {
         _deposit(alice, aliceSession, 100 * USDT);
         timed = new TimedUpDownModule(20, 30);
         vm.prank(admin);
-        vault.proposeModule(TIMED, address(timed));
+        vault.proposeModule(TIMED, address(timed), 1000);
         vm.warp(vm.getBlockTimestamp() + 24 hours);
         vm.prank(admin);
         vault.addModule(TIMED);
@@ -230,7 +236,7 @@ contract TimedEntryVaultTest is Base {
         InstantVault.SignedReading memory before = _reading(MARKET, q + 4, 604, 0);
         InstantVault.SignedReading memory entry = _reading(MARKET, q + 5, 605, entryLine);
         InstantVault.Fill memory f = _timedFill(it, 0, 1, 2);
-        (,,, uint32 epoch,,,) = vault.players(alice);
+        (,,, uint32 epoch,,,,) = vault.players(alice);
         vm.prank(operator);
         vault.openTrades(_one(f), _three(quoted, before, entry));
         seq = q + 6;

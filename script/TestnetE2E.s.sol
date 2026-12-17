@@ -200,7 +200,8 @@ contract TestnetE2E is Script {
             items[k] = InstantVault.SettleItem({
                 id: t[k].id,
                 trade: t[k].rec,
-                evidence: k < 2 ? _idx(0, 1) : _idx(2, 3)
+                evidence: k < 2 ? _idx(0, 1) : _idx(2, 3),
+                witness: ""
             });
         }
         vm.startBroadcast(operator);
@@ -264,7 +265,7 @@ contract TestnetE2E is Script {
             books += (uint256(f) + l + fe) * CENT;
         }
         for (uint256 i; i < PLAYERS; ++i) {
-            (uint96 b, uint48 s,,,,,) = vault.players(players[i]);
+            (uint96 b, uint48 s,,,,,,) = vault.players(players[i]);
             books += b + uint256(s) * CENT;
         }
         (uint128 fees,,,) = vault.state();
@@ -321,8 +322,18 @@ contract TestnetE2E is Script {
         view
         returns (InstantVault.TradeRecord memory rec)
     {
-        (,,, uint32 epoch,,,) = vault.players(f.order.wallet);
+        (,,, uint32 epoch,,,,) = vault.players(f.order.wallet);
         rec.wallet = f.order.wallet;
+        bytes memory sig = f.signature;
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := mload(add(sig, 32))
+            s := mload(add(sig, 64))
+            v := byte(0, mload(add(sig, 96)))
+        }
+        rec.sessionKey = ecrecover(vault.hashOrder(f.order), v, r, s);
         rec.module = 1;
         rec.eventId = f.order.eventId;
         rec.marketId = f.order.marketId;

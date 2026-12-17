@@ -1,0 +1,98 @@
+{
+  "network": "BSC testnet",
+  "chainId": 97,
+  "version": "InstantVault v1, one pool per event (EIP-712 domain InstantVault version 1), with the wallet delay, graded results (D1) and fee-proportional refunds, and a new module 1 and module 2",
+  "deployedAt": "2026-12-17T02:52:38Z",
+  "sourceCommit": "working tree on 9a4bf3d, not yet committed (the wallet delay, D1 and fee-proportional refunds); pin the commit here once it is",
+  "compiler": "solc 0.8.28, via_ir, optimizer 800 runs, evm cancun",
+  "deployedWith": "script/deploy-testnet.sh (PublicNode RPC), then script/testnet-setup.sh",
+  "deployer": "0x599db79A2f192A14bfef857462025014305AB33c",
+  "contracts": {
+    "InstantVault": {
+      "address": "0xBCaB478EB5059c441E344A1C7724bba54163f92e",
+      "creationTx": "0x595996afb498f485a9c17d9f11739cfdebf28695817525620aaf5e9e339b9d71",
+      "block": 148925827,
+      "gasUsed": 5579501,
+      "runtimeBytes": 24222,
+      "codehash": "0x711d7c2af606a2fe149a4ebf751e0e65908593fbd698ff06df8c936e821957ac",
+      "domainSeparator": "0x96b7ec20bb25b6b359ac6127e65ea3346a34491e6ecef28b1b1a818d548b3a6d",
+      "modules": {
+        "1": "UpDownModule below, price ceiling 10.00x",
+        "2": "TimedUpDownModule below, price ceiling 10.00x"
+      },
+      "sourcify": "not published"
+    },
+    "UpDownModule": {
+      "address": "0xBeF6c0ae396b3212d465688403d18a62D8a2ed1d",
+      "creationTx": "0xefe1f0e31cd528d63eefea59e2ed4231361d268b1ced8c78f405b5fa1e3a76e8",
+      "block": 148925814,
+      "gasUsed": 855045,
+      "runtimeBytes": 3701,
+      "codehash": "0xb8ad800b7f8f5e09d26683c35228c11b07a9bb4d5d5b630e4093f5b6dff279b3",
+      "note": "Module 1: caps 20 s late and 3 readings of entry lag"
+    },
+    "TimedUpDownModule": {
+      "address": "0x82b34C1b2267123cE32c75284A35473Cc3F35FAF",
+      "creationTx": "0x39b1d0f31c3cae79373ec6d7007d75ac465b7f4902df14b6e61220df389cb549",
+      "block": 148925820,
+      "gasUsed": 927712,
+      "runtimeBytes": 4037,
+      "codehash": "0x3df40c754d1e124949ca783498de4eedcbf9468627940ab7939e47ad2f652062",
+      "note": "Module 2: caps 20 s late and 30 s of entry wait"
+    },
+    "TestUSDT": {
+      "address": "0x6e1A88AD2cD18f3dA0f79FF14D20D939f8b74570",
+      "note": "The same test USDT as every earlier testnet deploy. Anyone may mint."
+    }
+  },
+  "roles": {
+    "admin": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "guardian": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "allocator": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "feeRecipient": "0x599db79A2f192A14bfef857462025014305AB33c",
+    "operator": "0xD97d8C0451FCC2ef4078cdE3628fCd3Aa12220bF",
+    "oracle": "0x9596702B27dD4b8F126c21383e298363410e9487",
+    "note": "On testnet the deployer is also the allocator (owner, 17 December 2026). Mainnet's admin is a Safe, so mainnet gets an allocator key of its own."
+  },
+  "settings": {
+    "unit": "1e16 (one cent)",
+    "feeLimitBps": 500,
+    "feeBps": 100,
+    "maxPriceX100": {
+      "1": 1000,
+      "2": 1000
+    },
+    "silenceSeconds": 21600,
+    "dayOffsetSeconds": 28800,
+    "keyChangeDelay": 86400,
+    "moduleGasLimit": 200000,
+    "walletDelaySeconds": 600
+  },
+  "setup": {
+    "treasury": "1000 tUSDT",
+    "txs": {
+      "mintTestUsdt": "0xb596741912bca3ceb11fc124f367174185ead37b83539c90f9ff674c936c07a1",
+      "approveVault": "0x4927c8db050622affc74a2694a2c69617f979c5b717b497947370c41ac492378",
+      "fundHouse": "0x7bff40ddc1d3092c7a098a022853fd72194349ea8edc934580109330ab5c112d",
+      "setFeeBps": "0x2184d9aab67c45b15092354cfbda3f779618741e98b9d603756c26daa359d08a"
+    },
+    "checkedAfter": "treasury 1000 tUSDT, vault tUSDT balance 1000, fee 100 bps, not paused; roles, settings, both modules and the domain separator read back from the chain"
+  },
+  "endToEnd": {
+    "by": "crisp-instant scripts/adapter_e2e.sh with NETWORK=bsc-testnet (the engine, chain/'s operator, oracle and allocator, and crisp-trading's venue adapter run locally, sending to this vault); five fresh test players",
+    "ranAt": "2026-12-17T03:08Z to 03:14Z",
+    "result": "50 of 50 checks passed",
+    "steps": [
+      "the allocator opened the event's pool (event 1797477091) with $50 from the treasury",
+      "five players: a v1 permission signed by each wallet, authorised by the operator through the venue; Fund In $50 each as moves signed by their session keys",
+      "three rounds of an up and a down $2 trade per player: 30 module 1 orders signed by crisp-trading with the session keys, booked by the engine, opened and settled on chain",
+      "each venue balance equal to the vault's on chain ($49.28 each); a $10 withdrawal paid to the wallet; one over the balance refused; $7 sent straight to an account credited by the inflow watcher",
+      "the market switched off: the allocator closed the pool, the treasury $1,000.00 before and $1,003.00 after"
+    ],
+    "timing": "opens booked to receipt 1.65 s p50, 1.87 s at most; send to receipt 1.53 s p50, 1.76 s at most; at least 16.3 s of deadline left; setup 5.0 s p50, Fund In 2.7 s p50",
+    "allocatorTxs": {
+      "openPool": "0x67adb693be6aea8893f8afa18009d7e8d9decc908707f7139e27a433e3c13152",
+      "closePool": "0xb504319367a2b531d11d411faf6b1e721c9af28d0b4ab867d245881820e6a3c2"
+    }
+  }
+}

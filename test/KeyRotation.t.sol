@@ -121,7 +121,7 @@ contract KeyRotationTest is Base {
         // Readings from the old oracle are no longer accepted.
         InstantVault.SignedReading[] memory rs = _two(_reading(MARKET, seq, 629, 0), _reading(MARKET, seq + 1, 630, 9));
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1), witness: ""});
         vm.prank(operator);
         vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 0));
         vault.settleTrades(items, rs);

@@ -67,9 +67,9 @@ abstract contract Base is Test {
             feeRoundsUp: false,
             silenceSeconds: 6 hours,
             dayOffsetSeconds: 8 hours,
-            maxPriceX100: 500,
             keyChangeDelay: 24 hours,
-            moduleGasLimit: 200_000
+            moduleGasLimit: 200_000,
+            walletDelaySeconds: 10 minutes
         });
     }
 
@@ -79,7 +79,23 @@ abstract contract Base is Test {
     }
 
     function _newVault(InstantVault.Config memory c) internal returns (InstantVault) {
-        return new InstantVault(c, _modules());
+        return new InstantVault(c, _inits(_modules()));
+    }
+
+    /// The price ceiling (x100) every test module is registered with: 5.00x.
+    uint16 internal constant PRICE_CAP = 500;
+
+    /// Modules as the vault registers them at deploy, each with the tests' price ceiling.
+    function _inits(address[] memory m) internal pure returns (InstantVault.ModuleInit[] memory inits) {
+        inits = new InstantVault.ModuleInit[](m.length);
+        for (uint256 i; i < m.length; ++i) {
+            inits[i] = InstantVault.ModuleInit({impl: m[i], maxPriceX100: _ceiling(i)});
+        }
+    }
+
+    /// The price ceiling of the module registered at deploy in position `i` (id `i + 1`).
+    function _ceiling(uint256) internal pure virtual returns (uint16) {
+        return PRICE_CAP;
     }
 
     function setUp() public virtual {
@@ -240,7 +256,8 @@ abstract contract Base is Test {
             signature: _sign(sessionKey, vault.hashOrder(it)),
             priceX100: price,
             feeBps: feeBps,
-            entry: _idx(entry)
+            entry: _idx(entry),
+            witness: ""
         });
     }
 
@@ -271,15 +288,38 @@ abstract contract Base is Test {
         );
     }
 
+    /// What a module 1 result returns on a stake (after its fee), as `rules::returned`: the whole payout on a win, the
+    /// stake on a tie or a void, nothing on a loss.
+    function _back(Outcome o, uint256 stakeUnits, uint16 priceX100) internal view returns (uint256) {
+        if (o == Outcome.Won) return vault.payout(stakeUnits, priceX100);
+        if (o == Outcome.Tied || o == Outcome.Void) return stakeUnits;
+        return 0;
+    }
+
+    /// The session key that signed a fill's order.
+    function _signer(InstantVault.Fill memory o) internal view returns (address) {
+        bytes memory sig = o.signature;
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := mload(add(sig, 32))
+            s := mload(add(sig, 64))
+            v := byte(0, mload(add(sig, 96)))
+        }
+        return ecrecover(vault.hashOrder(o.order), v, r, s);
+    }
+
     function _record(InstantVault.Fill memory o, Reading memory entry, uint32 epoch)
         internal
-        pure
+        view
         returns (InstantVault.TradeRecord memory)
     {
         (uint32 duration,,, uint32 maxLate) = abi.decode(o.order.terms, (uint32, uint64, uint32, uint32));
         int64 line = int64(int256(uint256(entry.line)));
         return InstantVault.TradeRecord({
             wallet: o.order.wallet,
+            sessionKey: _signer(o),
             module: o.order.module,
             eventId: o.order.eventId,
             marketId: o.order.marketId,
@@ -339,7 +379,7 @@ abstract contract Base is Test {
     ) internal returns (Opened memory r) {
         InstantVault.SignedReading memory entry = _readingFor(eventId, MARKET, seq, 600, entryLine);
         InstantVault.Fill memory o = _fill(_orderFor(eventId, wallet, side, stake, 30), sessionKey, price, feeBps, 0);
-        (,,, uint32 epoch,,,) = vault.players(wallet);
+        (,,, uint32 epoch,,,,) = vault.players(wallet);
         vm.prank(operator);
         vault.openTrades(_one(o), _one(entry));
         seq += 1;
@@ -353,7 +393,7 @@ abstract contract Base is Test {
 
     function _settleItem(Opened memory c) internal pure returns (InstantVault.SettleItem[] memory items) {
         items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1), witness: ""});
     }
 
     function _settleAt(Opened memory c, int64 line, int32 prevClock, int32 settleClock) internal {
@@ -464,12 +504,33 @@ abstract contract Base is Test {
 
     // ------------------------------------------------------------------------------------------ views
 
+    /// The operator lands one accepted order on the current reading; true if it opened.
+    function _land(InstantVault.Fill memory f) internal returns (bool) {
+        InstantVault.SignedReading[] memory rs = _one(_reading(MARKET, seq, 600, 0));
+        vm.prank(operator);
+        vault.openTrades(_one(f), rs);
+        return vault.trades(vault.hashOrder(f.order)) != bytes32(0);
+    }
+
+    /// The wallet withdraws itself: it asks, waits the vault's wallet delay, then withdraws.
+    function _walletWithdraw(address wallet, uint256 amount) internal {
+        vm.prank(wallet);
+        vault.requestWithdrawal();
+        vm.warp(block.timestamp + vault.walletDelaySeconds());
+        vm.prank(wallet);
+        vault.withdraw(wallet, amount);
+    }
+
+    function _withdrawableAt(address a) internal view returns (uint32 at) {
+        (,,,,,,, at) = vault.players(a);
+    }
+
     function _balance(address a) internal view returns (uint256 f) {
-        (f,,,,,,) = vault.players(a);
+        (f,,,,,,,) = vault.players(a);
     }
 
     function _openStake(address a) internal view returns (uint256 s) {
-        (, uint48 u,,,,,) = vault.players(a);
+        (, uint48 u,,,,,,) = vault.players(a);
         s = uint256(u) * CENT;
     }
 
@@ -543,7 +604,7 @@ abstract contract Base is Test {
     }
 
     function _playerTail(address a) internal view returns (uint96, uint48, uint48, uint32, uint32, uint32, int64) {
-        (uint96 f, uint48 s, uint48 l, uint32 e, uint32 lo, uint32 d, int64 dl) = vault.players(a);
+        (uint96 f, uint48 s, uint48 l, uint32 e, uint32 lo, uint32 d, int64 dl,) = vault.players(a);
         return (f, s, l, e, lo, d, dl);
     }
 }

@@ -83,7 +83,7 @@ contract GasTest is Base {
         sitems = new InstantVault.SettleItem[](trades.length);
         for (uint256 i; i < trades.length; ++i) {
             uint256 e = i % events;
-            sitems[i] = InstantVault.SettleItem({id: trades[i].id, trade: trades[i].rec, evidence: _idx(2 * e, 2 * e + 1)});
+            sitems[i] = InstantVault.SettleItem({id: trades[i].id, trade: trades[i].rec, evidence: _idx(2 * e, 2 * e + 1), witness: ""});
         }
     }
 
@@ -113,7 +113,7 @@ contract GasTest is Base {
                 srs[2 * i] = _readingFor(id, MARKET, seq + uint64(2 * i), 629, 1_000);
                 srs[2 * i + 1] = _readingFor(id, MARKET, seq + uint64(2 * i) + 1, 630, 1_200);
                 sitems[i] =
-                    InstantVault.SettleItem({id: trades[i].id, trade: trades[i].rec, evidence: _idx(2 * i, 2 * i + 1)});
+                    InstantVault.SettleItem({id: trades[i].id, trade: trades[i].rec, evidence: _idx(2 * i, 2 * i + 1), witness: ""});
             }
         }
         bytes memory settleData = abi.encodeCall(InstantVault.settleTrades, (sitems, srs));

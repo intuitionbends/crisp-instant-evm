@@ -17,8 +17,8 @@ contract Eip712Test is Test {
     function setUp() public {
         vm.chainId(97);
         MockUSDT usdt = new MockUSDT();
-        address[] memory modules = new address[](1);
-        modules[0] = address(new UpDownModule(120, 10));
+        InstantVault.ModuleInit[] memory modules = new InstantVault.ModuleInit[](1);
+        modules[0] = InstantVault.ModuleInit({impl: address(new UpDownModule(120, 10)), maxPriceX100: 1000});
         vault = new InstantVault(
             InstantVault.Config({
                 token: address(usdt),
@@ -33,9 +33,9 @@ contract Eip712Test is Test {
                 feeRoundsUp: false,
                 silenceSeconds: 6 hours,
                 dayOffsetSeconds: 8 hours,
-                maxPriceX100: 1000,
                 keyChangeDelay: 24 hours,
-                moduleGasLimit: 200_000
+                moduleGasLimit: 200_000,
+                walletDelaySeconds: 10 minutes
             }),
             modules
         );

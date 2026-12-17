@@ -18,9 +18,10 @@ contract ConstructorTest is Base {
         assertEq(vault.feeLimitBps(), 500);
         assertEq(vault.silenceSeconds(), 6 hours);
         assertEq(vault.dayOffsetSeconds(), 8 hours);
-        assertEq(vault.maxPriceX100(), 500);
+        (,, uint16 cap,) = vault.modules(UPDOWN);
+        assertEq(cap, PRICE_CAP);
         assertEq(vault.moduleGasLimit(), 200_000);
-        (address impl, bytes32 codehash, bool open) = vault.modules(UPDOWN);
+        (address impl, bool open,, bytes32 codehash) = vault.modules(UPDOWN);
         assertEq(impl, address(updown));
         assertEq(codehash, address(updown).codehash);
         assertTrue(open);
@@ -78,15 +79,16 @@ contract ConstructorTest is Base {
     }
 
     function test_revert_badConfig() public {
-        for (uint256 k; k < 7; ++k) {
+        for (uint256 k; k < 8; ++k) {
             InstantVault.Config memory c = _config();
+            if (k == 7) c.walletDelaySeconds = 0;
             if (k == 6) c.moduleGasLimit = 49_999;
             if (k == 0) c.token = makeAddr("not a contract");
             if (k == 1) c.unit = 0;
             if (k == 2) c.feeLimitBps = 10_001;
             if (k == 3) c.silenceSeconds = 0;
             if (k == 4) c.dayOffsetSeconds = 1 days;
-            if (k == 5) c.maxPriceX100 = 100;
+            if (k == 5) c.keyChangeDelay = 0;
             vm.expectRevert(InstantVault.BadConfig.selector);
             _newVault(c);
         }
@@ -578,7 +580,7 @@ contract OpenTest is Base {
     }
 
     function test_revert_balanceShort() public {
-        vm.prank(alice);
+        vm.prank(operator);
         vault.withdraw(alice, 490 * USDT);
         _expectOpenRefused(
             _fill(_order(alice, 0, 10 * USDT + CENT, 30), aliceSessionKey, 190, 0, 0),
@@ -678,7 +680,7 @@ contract OpenTest is Base {
             _readingFor(OTHER_EVENT, MARKET, seq, 600, 0),
             InstantVault.Refusal.PoolClosed
         );
-        vm.prank(alice);
+        vm.prank(operator);
         vault.withdraw(alice, 450 * USDT);
         _expectOpenRefused(
             _fill(_orderFor(OTHER_EVENT, alice, 0, 60 * USDT, 30), aliceSessionKey, 190, 0, 0),
@@ -850,7 +852,7 @@ contract SettleTest is Base {
         Opened memory c = _opened(vault.hashOrder(o.order), _record(o, entry.reading, 0));
         InstantVault.SignedReading memory q = _reading(MARKET, seq + 1, 640, 3);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1), witness: ""});
         vm.prank(operator);
         vault.settleTrades(items, _two(entry, q));
         assertEq(_balance(alice), 500 * USDT + 90 * CENT);
@@ -863,8 +865,8 @@ contract SettleTest is Base {
         InstantVault.SignedReading memory p = _reading(MARKET, seq, 629, 50);
         InstantVault.SignedReading memory q = _reading(MARKET, seq + 1, 631, 80);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](2);
-        items[0] = InstantVault.SettleItem({id: a.id, trade: a.rec, evidence: _idx(0, 1)});
-        items[1] = InstantVault.SettleItem({id: b.id, trade: b.rec, evidence: _idx(0, 1)});
+        items[0] = InstantVault.SettleItem({id: a.id, trade: a.rec, evidence: _idx(0, 1), witness: ""});
+        items[1] = InstantVault.SettleItem({id: b.id, trade: b.rec, evidence: _idx(0, 1), witness: ""});
         vm.prank(operator);
         vault.settleTrades(items, _two(p, q));
         // Alice Up wins: net 198 x 1.90 = 376 cents. Bob Down loses.
@@ -910,7 +912,7 @@ contract SettleTest is Base {
         InstantVault.Refusal why
     ) internal {
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1), witness: ""});
         uint256 balanceBefore = _balance(c.rec.wallet);
         uint256 freeBefore = _poolFree();
         uint256 feesBefore = _fees();
@@ -935,7 +937,7 @@ contract SettleTest is Base {
         InstantVault.SignedReading memory q = _reading(MARKET, seq + 1, 630, 9);
         q.reading.line = _line(10);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 1), witness: ""});
         vm.prank(operator);
         vm.expectRevert(abi.encodeWithSelector(InstantVault.BadReading.selector, 1));
         vault.settleTrades(items, _two(p, q));
@@ -974,8 +976,8 @@ contract SettleTest is Base {
         InstantVault.SignedReading memory p = _reading(MARKET, seq, 629, 0);
         InstantVault.SignedReading memory q = _reading(MARKET, seq + 1, 630, 5);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](2);
-        items[0] = InstantVault.SettleItem({id: a.id, trade: a.rec, evidence: _idx(0, 1)});
-        items[1] = InstantVault.SettleItem({id: b.id, trade: b.rec, evidence: _idx(0, 1)});
+        items[0] = InstantVault.SettleItem({id: a.id, trade: a.rec, evidence: _idx(0, 1), witness: ""});
+        items[1] = InstantVault.SettleItem({id: b.id, trade: b.rec, evidence: _idx(0, 1), witness: ""});
         vm.prank(operator);
         vault.settleTrades(items, _two(p, q));
         assertEq(vault.trades(b.id), bytes32(uint256(1)), "b settled");
@@ -985,7 +987,7 @@ contract SettleTest is Base {
     function test_revert_badReadingIndex() public {
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](1);
-        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 2)});
+        items[0] = InstantVault.SettleItem({id: c.id, trade: c.rec, evidence: _idx(0, 2), witness: ""});
         InstantVault.SignedReading[] memory rs = _two(_reading(MARKET, seq, 629, 0), _reading(MARKET, seq + 1, 630, 9));
         vm.prank(operator);
         vm.expectRevert(
@@ -1114,7 +1116,7 @@ contract SettleTest is Base {
         InstantVault.SignedReading memory q = _reading(MARKET, seq + 1, 651, 9);
         InstantVault.SettleItem[] memory items = _settleItem(c);
         vm.expectEmit(true, true, true, true, address(vault));
-        emit InstantVault.TradeVoided(c.id, alice, EVENT, "late_tick", 10 * USDT);
+        emit InstantVault.TradeSettled(c.id, alice, EVENT, 1_000_000, 0, "late_tick", 10 * USDT, 0);
         vm.prank(operator);
         vault.settleTrades(items, _two(p, q));
         assertEq(_balance(alice), 500 * USDT);
@@ -1250,27 +1252,129 @@ contract WithdrawTest is Base {
 
     function test_userWithdrawsAll() public {
         uint256 before = usdt.balanceOf(alice);
+        _walletWithdraw(alice, type(uint256).max);
+        assertEq(usdt.balanceOf(alice), before + 100 * USDT);
+        assertEq(_balance(alice), 0);
+    }
+
+    /// The wallet's own withdraw opens only once its request has waited the wallet delay, to the second.
+    function test_walletWaitsForItsRequest() public {
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.WithdrawalNotReady.selector, 0));
+        vault.withdraw(alice, 1);
+
+        uint256 at = block.timestamp + vault.walletDelaySeconds();
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit InstantVault.WithdrawalRequested(alice, at);
+        vm.prank(alice);
+        vault.requestWithdrawal();
+        assertEq(_withdrawableAt(alice), at);
+
+        vm.warp(at - 1);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.WithdrawalNotReady.selector, at));
+        vault.withdraw(alice, 1);
+
+        vm.warp(at);
+        vm.prank(alice);
+        vault.withdraw(alice, 1);
+        assertEq(_balance(alice), 100 * USDT - 1);
+    }
+
+    /// A request moves nothing and sets nothing aside: the balance can still be staked in full.
+    function test_requestMovesNothing() public {
+        vm.prank(alice);
+        vault.requestWithdrawal();
+        assertEq(_balance(alice), 100 * USDT);
+        assertEq(vault.balanceOf(alice), 100 * USDT);
+        _openOne(alice, aliceSessionKey, 0, 100 * USDT, 190, 0, 0);
+        assertEq(_openStake(alice), 100 * USDT);
+    }
+
+    /// Each request serves one withdrawal; a second needs a new request and a new wait.
+    function test_oneRequestOneWithdrawal() public {
+        _walletWithdraw(alice, 10 * USDT);
+        assertEq(_withdrawableAt(alice), 0);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.WithdrawalNotReady.selector, 0));
+        vault.withdraw(alice, 10 * USDT);
+    }
+
+    /// Amount 0 takes the request back, before or after it matures, and moves nothing.
+    function test_zeroTakesTheRequestBack() public {
+        vm.prank(alice);
+        vault.requestWithdrawal();
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit InstantVault.WithdrawalRequested(alice, 0);
+        vm.prank(alice);
+        vault.withdraw(alice, 0);
+        assertEq(_withdrawableAt(alice), 0);
+        assertEq(_balance(alice), 100 * USDT);
+
+        vm.prank(alice);
+        vault.requestWithdrawal();
+        vm.warp(block.timestamp + vault.walletDelaySeconds());
+        vm.prank(alice);
+        vault.withdraw(alice, 0);
+        assertEq(_withdrawableAt(alice), 0);
+        assertEq(_balance(alice), 100 * USDT);
+    }
+
+    function test_newRequestStartsTheWaitAgain() public {
+        vm.prank(alice);
+        vault.requestWithdrawal();
+        vm.warp(block.timestamp + vault.walletDelaySeconds() - 1);
+        vm.prank(alice);
+        vault.requestWithdrawal();
+        uint256 at = block.timestamp + vault.walletDelaySeconds();
+        assertEq(_withdrawableAt(alice), at);
+        vm.warp(at - 1);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(InstantVault.WithdrawalNotReady.selector, at));
+        vault.withdraw(alice, 1);
+    }
+
+    /// Nothing the operator does sets, clears or delays a wallet's request: it is the wallet's way to its free
+    /// balance past an operator that ignores it.
+    function test_operatorCannotBlockOrResetARequest() public {
+        vm.prank(alice);
+        vault.requestWithdrawal();
+        uint32 at = _withdrawableAt(alice);
+        Opened memory c = _openOne(alice, aliceSessionKey, 0, 10 * USDT, 190, 0, 0);
+        _settleOne(c, 1);
+        vm.startPrank(operator);
+        vault.withdraw(alice, 1 * USDT);
+        vault.deposit(alice, aliceSession, 1 * USDT);
+        vm.stopPrank();
+        _authorise(_permission(alice, makeAddr("tablet"), 1), aliceKey);
+        assertEq(_withdrawableAt(alice), at);
+        vm.warp(at);
         vm.prank(alice);
         vault.withdraw(alice, type(uint256).max);
-        assertEq(usdt.balanceOf(alice), before + 100 * USDT);
         assertEq(_balance(alice), 0);
     }
 
     function test_openStakeStaysUntilSettled() public {
         _openOne(alice, aliceSessionKey, 0, 30 * USDT, 190, 0, 0);
         vm.prank(alice);
+        vault.requestWithdrawal();
+        vm.warp(block.timestamp + vault.walletDelaySeconds());
+        vm.prank(alice);
         vm.expectRevert(InstantVault.InsufficientBalance.selector);
         vault.withdraw(alice, 70 * USDT + 1);
-        vm.prank(operator);
+        vm.prank(alice);
         vault.withdraw(alice, type(uint256).max);
         assertEq(_openStake(alice), 30 * USDT);
+        assertEq(_balance(alice), 0);
     }
 
     function test_worksWhilePaused() public {
         vm.prank(guardian);
         vault.pause();
-        vm.prank(alice);
+        _walletWithdraw(alice, 1);
+        vm.prank(operator);
         vault.withdraw(alice, 1);
+        assertEq(_balance(alice), 100 * USDT - 2);
     }
 
     function test_revert_notAllowed() public {
@@ -1289,10 +1393,24 @@ contract WithdrawTest is Base {
     }
 
     function test_revert_transferFails() public {
+        vm.prank(alice);
+        vault.requestWithdrawal();
+        vm.warp(block.timestamp + vault.walletDelaySeconds());
         usdt.setReturnFalse(true);
         vm.prank(alice);
         vm.expectRevert(InstantVault.TransferFailed.selector);
         vault.withdraw(alice, 1);
+        assertGt(_withdrawableAt(alice), 0, "a failed withdrawal keeps the request");
+    }
+
+    /// Exit pays everything, so it also clears a request: money deposited later waits for a new one.
+    function test_exitClearsTheRequest() public {
+        vm.prank(alice);
+        vault.requestWithdrawal();
+        vm.warp(block.timestamp + 6 hours);
+        vm.prank(alice);
+        vault.exit();
+        assertEq(_withdrawableAt(alice), 0);
     }
 }
 
@@ -1324,7 +1442,7 @@ contract ExitTest is Base {
         assertEq(usdt.balanceOf(alice), before + 100 * USDT);
         assertEq(_balance(alice), 0);
         assertEq(_openStake(alice), 0);
-        (,, uint48 liab, uint32 epoch,,,) = vault.players(alice);
+        (,, uint48 liab, uint32 epoch,,,,) = vault.players(alice);
         assertEq(liab, 0);
         assertEq(epoch, 1);
         // The handed-back trade keeps its lock (fee 30, net 2,970, liability 2,673 cents) in its pool until released.
@@ -1416,23 +1534,80 @@ contract ExitTest is Base {
     }
 }
 
-contract RevokeTest is Base {
-    function test_revokeStopsDepositsAndFillsButOpenTradesStand() public {
+contract RevokeDelayTest is Base {
+    function setUp() public override {
+        super.setUp();
         _authoriseDefaults();
         _deposit(alice, aliceSession, 10 * USDT);
+    }
+
+    /// A revoke ends the key's permission a wallet delay from now, so orders it signed that were already accepted
+    /// still land within that time.
+    function test_revokedKeyStillLandsAcceptedOrdersWithinTheDelay() public {
+        InstantVault.Fill memory accepted = _fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0);
+        uint256 until = block.timestamp + vault.walletDelaySeconds();
+        vm.expectEmit(true, true, false, true, address(vault));
+        emit InstantVault.Revoked(alice, aliceSession, until);
+        vm.prank(alice);
+        vault.revoke(aliceSession);
+        (, uint32 validUntil,,) = vault.permissions(alice, aliceSession);
+        assertEq(validUntil, until);
+
+        vm.prank(operator);
+        vault.deposit(alice, aliceSession, 1);
+        vm.warp(accepted.order.deadline);
+        assertTrue(_land(accepted), "the accepted order opened");
+    }
+}
+
+contract RevokeTest is Base {
+    function setUp() public override {
+        super.setUp();
+        _authoriseDefaults();
+        _deposit(alice, aliceSession, 10 * USDT);
+    }
+
+    /// After the delay the key signs nothing: no deposit, no fill. Trades already open stand, and the revoked
+    /// permission cannot be replayed (its nonce is spent).
+    function test_revokeStopsDepositsAndFillsAfterTheDelayButOpenTradesStand() public {
         Opened memory c = _openOne(alice, aliceSessionKey, 0, 1 * USDT, 190, 0, 0);
         vm.prank(alice);
         vault.revoke(aliceSession);
+        vm.warp(block.timestamp + vault.walletDelaySeconds() + 1);
         vm.prank(operator);
         vm.expectRevert(InstantVault.PermissionExpired.selector);
         vault.deposit(alice, aliceSession, 1);
+        _openExpectRejected(
+            _one(_fill(_order(alice, 0, 1 * USDT, 30), aliceSessionKey, 190, 0, 0)),
+            _one(_reading(MARKET, seq, 600, 0)),
+            0,
+            InstantVault.Refusal.NoPermission
+        );
         _settleOne(c, 1);
-        // The revoked permission cannot be replayed: its nonce is spent.
         InstantVault.Permission memory p = _permission(alice, aliceSession, 1);
         bytes memory sig = _sign(aliceKey, vault.hashPermission(p));
         vm.prank(operator);
         vm.expectRevert(InstantVault.StaleNonce.selector);
         vault.authorise(p, sig);
+    }
+
+    /// A revoke only ever brings the end forward; a key with no permission stays without one.
+    function test_revokeNeverLengthensAPermission() public {
+        InstantVault.Permission memory p = _permission(alice, aliceSession, 2);
+        p.validUntil = uint64(block.timestamp + 60);
+        _authorise(p, aliceKey);
+        vm.prank(alice);
+        vault.revoke(aliceSession);
+        (, uint32 validUntil,,) = vault.permissions(alice, aliceSession);
+        assertEq(validUntil, block.timestamp + 60);
+
+        address never = makeAddr("never authorised");
+        vm.expectEmit(true, true, false, true, address(vault));
+        emit InstantVault.Revoked(alice, never, 0);
+        vm.prank(alice);
+        vault.revoke(never);
+        (, validUntil,,) = vault.permissions(alice, never);
+        assertEq(validUntil, 0);
     }
 }
 

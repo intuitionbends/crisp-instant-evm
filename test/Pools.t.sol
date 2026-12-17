@@ -260,8 +260,8 @@ contract PoolIsolationTest is PoolBase {
         ev[2] = _readingFor(B, MARKET, seq, 629, 100);
         ev[3] = _readingFor(B, MARKET, seq + 1, 630, 90);
         InstantVault.SettleItem[] memory items = new InstantVault.SettleItem[](2);
-        items[0] = InstantVault.SettleItem({id: a.id, trade: a.rec, evidence: _idx(0, 1)});
-        items[1] = InstantVault.SettleItem({id: b.id, trade: b.rec, evidence: _idx(2, 3)});
+        items[0] = InstantVault.SettleItem({id: a.id, trade: a.rec, evidence: _idx(0, 1), witness: ""});
+        items[1] = InstantVault.SettleItem({id: b.id, trade: b.rec, evidence: _idx(2, 3), witness: ""});
         vm.prank(operator);
         vault.settleTrades(items, ev);
         // Alice Up lost in A; Bob Down won in B (net 3 x 2.10 = 6.30).
@@ -330,7 +330,7 @@ contract PoolIsolationTest is PoolBase {
         assertTrue(seen);
         Opened memory c = _opened(vault.hashOrder(f.order), _record(f, r.reading, 0));
         vm.expectEmit(true, true, true, true, address(vault));
-        emit InstantVault.TradeSettled(c.id, alice, B, Outcome.Won, 190 * CENT, 0);
+        emit InstantVault.TradeSettled(c.id, alice, B, 0, 1_000_000, bytes32(0), 190 * CENT, 0);
         _settleOne(c, 5);
     }
 }

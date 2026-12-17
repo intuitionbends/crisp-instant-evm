@@ -552,3 +552,128 @@ applies to fees once swept or closed into the fee balance).
 4. The allocator's mainnet key made in the owner's terminal, as the other role keys were; console alerts on pool
    moves (V1-01, V1-02).
 5. The migration in MIGRATION-V1.md.
+6. The wallet delay (below): its operator rules (W-02 to W-04) in the engine and operator, and a fresh testnet deploy
+   with it and module 2.
+
+## InstantVault v1: the wallet delay
+
+Added on 16 December 2026, before v1's first mainnet deploy, at the owner's request: Instant Markets are to be offered
+through outside apps ("builders") whose users hold their own wallets and keys. Internal review only, like the rest of
+this file; no independent audit yet.
+
+### What changed
+
+| Change | What could go wrong | What stops it | Tests |
+|---|---|---|---|
+| `requestWithdrawal()` (the wallet) stamps `players[w].withdrawableAt = now + walletDelaySeconds`; the wallet's own `withdraw` needs a stamp that has passed, and clears it | The request sets money aside and so makes an accepted order fail (`BalanceShort`); the wallet withdraws early; the operator blocks or resets the request; one request serves many withdrawals | The request writes only the stamp: no balance moves. `withdraw` checks the stamp before anything else for a wallet caller and clears it (amount 0 only clears it). Only the wallet's own calls touch it; `exit` clears it | `WithdrawTest` (wait to the second, one request one withdrawal, amount 0, new request restarts, the operator cannot block or reset it, a failed transfer keeps the request, pause), `test_requestMovesNothing`, handler's `requestWithdrawal`, `attackEarlyWithdraw` and `griefBatch` |
+| `revoke(key)` brings the permission's end to `now + walletDelaySeconds` (never later) instead of deleting it | The revoke makes an accepted order fail (`NoPermission`); it lengthens a permission; it resets a nonce | Only `validUntil` is lowered; the nonce map is untouched, so the revoked permission still cannot be replayed | `RevokeDelayTest`, `RevokeTest`, `test_cannotRevokeSomeoneElsesKey` |
+| `walletDelaySeconds`, a constructor setting (immutable, above 0) | A zero delay switches the protection off | The constructor refuses 0 | `test_revert_badConfig` |
+| `Player` gains `withdrawableAt` in its second slot; `Revoked` gains `until`; new `WithdrawalRequested(wallet, at)` and `WithdrawalNotReady(at)` | Opens or settles cost more; the off-chain readers break | The second slot is already read by every open and never written by it; measured open and settle gas is unchanged (63,318 and 36,541 per trade in batches of 50). The `players()` getter returns one more field and `Revoked` one more argument: crisp-trading's v1 ABI is not written yet (INTEGRATION-V1.md) | `test/Gas.t.sol` |
+
+No external call was added. `requestWithdrawal` and the wallet's `withdraw` work while paused, like every other way
+out.
+
+### Findings
+
+**W-01 · High (fixed) · A wallet could cancel an accepted order for free.** The operator accepts an order, books it
+on the balance it knows, and lands it a moment later. Between the two, the wallet could withdraw its balance or revoke
+the key, and the open was refused; the engine then returned the stake. A wallet holding its own key could do this
+whenever the first second after its entry went against it. Fixed by the wallet delay: within `walletDelaySeconds` of a
+request or a revoke, every order accepted before it still lands. `test_walletCannotUndoAnAcceptedOrder`.
+
+**W-02 · Medium (operator rule) · A request that has waited out the delay is an instant withdrawal.** The vault cannot
+know which orders the operator has accepted. The operator must accept no order from a wallet while it has a request
+outstanding (from `WithdrawalRequested` until the wallet's `Withdrawn`, or a `WithdrawalRequested` with 0), read every
+wallet's `withdrawableAt` from chain after a restart and once a minute, and refuse vault orders when neither the
+event watcher nor that read is recent. The delay must be above the longest an accepted order may wait to land; what is
+left of it (about 8 minutes) is how late the operator may learn of a request. A check in `_open` refusing orders
+whose deadline reaches a pending request was considered and left out: the wallet could lift that refusal by taking its
+request back once its trade was winning, and keep the refusal when it was losing.
+`test_residual_aMaturedRequestCanUndoAnOrder`.
+
+**W-03 · Medium (operator rule) · Exit after operator silence.** `exit` empties the balance at once after
+`silenceSeconds` with no operator call. On BSC every operator call refreshes the clock, so the operator must call well
+inside that even with nothing to do (an empty `voidTrades` changes nothing else), and accept no order while its last
+call is near `silenceSeconds` old, or from a wallet whose newest open trade is (the stuck-trade exit).
+`test_residual_operatorSilenceOpensExitAndAHeartbeatClosesIt`.
+
+**W-04 · Medium (operator rule) · A newer permission replaces the old one at once.** One with smaller limits or an
+earlier end makes an accepted order fail. The wallet signs it, but only the operator lands it (`authorise`), so the
+operator holds a new permission back until the wallet's accepted orders have landed.
+`test_residual_aNewerPermissionCanUndoAnOrder`.
+
+**W-05 · Info · A revoked key keeps working on chain for the delay.** A thief holding a session key could still have
+orders filled for up to `walletDelaySeconds` after the wallet revokes it, within the permission's limits, and the money
+can only ever go to the wallet. Only the operator submits orders, and it stops taking the key's orders when it sees
+`Revoked`, so in practice the key is dead at once.
+
+**W-06 · Info · The wallet's own withdrawal now waits.** A wallet whose operator ignores it reaches its free balance
+after `walletDelaySeconds` (10 minutes in the deploy script) rather than at once, and its stakes after
+`silenceSeconds` through `exit`, as before. Nothing the operator does can delay or reset a request
+(`test_operatorCannotBlockOrResetARequest`).
+
+### How it was checked
+
+- **Tests:** 303 unit, fuzz and audit tests pass (and the 8 invariant tests): 14 are new for the delay and 13 were
+  changed for it. The batch-griefing test
+  now uses causes a wallet still controls (an order over its balance, one signed by another key); the old version
+  (Eve empties her balance before the batch) is now the attack that W-01 closes.
+- **Invariants:** the handler's wallet withdrawals go through a request and the delay, a new action makes requests
+  alone, and a new attack withdraws before the delay ends. All six invariants hold at 256 runs × 100 calls with no
+  reverts, and a 3,000-call sequence reaches every action (38 wallet withdrawals, 101 requests, 56 early-withdrawal
+  attacks, 21 griefing batches) with no attack succeeding.
+- **Size:** 23,572 bytes of runtime code at 800 optimizer runs, 1,004 under EIP-170 (544 more than before).
+- **Not yet run on this version:** Slither, the fork test with a real Kernel account (`test/fork/run.sh`), and a
+  testnet deploy. The BSC testnet v1 (`0x7355254CE6B801F24E5521736f6D4EA9A0746721`) predates the delay and module 2 and
+  needs a fresh deploy.
+
+### Solana
+
+The Solana vault (`crisp-instant-solana`) has the same levers and needs the same change for the two chains to stay
+alike: a `request_withdrawal` stamp on the player account and a wallet `withdraw` that needs it, `revoke` lowering the
+permission's end, `exit` clearing the stamp, and a `wallet_delay_seconds` in the vault's config. Its heartbeat already
+covers W-03. Not done: Solana is on hold (owner, 16 December 2026), so the two vaults differ here until it is
+picked up again.
+
+## InstantVault v1: graded results and module ceilings
+
+Added on 16 December 2026, before v1's first mainnet deploy, from the owner's decision on VAULT-DESIGN-PROPOSAL.md (D1:
+a vault generic for every future module's rules; D4: a trade reads only its own market; D5: no module-scoped
+permissions; D2 and D3 deferred). Internal review only, like the rest of this file.
+
+### What changed
+
+| Change | What could go wrong | What stops it | Tests |
+|---|---|---|---|
+| A module answers two shares (parts per million): the part of the stake refunded with the same part of its fee, and the share of the rest's maximum paid, with a reason | A module pays more than was locked; a share is read wrongly; rounding mints or loses a unit | The vault computes everything from the stake, fee and price in integers, rounding down at each step (`settled`, README "What it holds"); a share above 1,000,000, or a refund with no reason, is `ModuleFailed`. The pool's gain is `pay − netBack − won`, never negative, since `(net − netBack) × price / 100 + netBack ≤ pay` for prices of at least 1.00x; what moves always adds up to the stake plus the lock | `test_aGradedResultPaysItsShare`, `test_aHalfLossRefundsHalfTheStakeAndHalfItsFee`, `test_aHalfWinRefundsHalfAndPaysTheOtherHalf`, `testFuzz_settledAddsUpExactlyAndNeverMints` (50,001 runs), `test_decideFailuresRevertTheBatchButTrapNothing` (a share or a refund above the whole, a refund with no reason), the handler's graded toy results against an independently restated shadow ledger |
+| A price ceiling per module, pinned at registration | A module listed with a ceiling below par; a ceiling changed later | `proposeModule` and the constructor refuse a ceiling under 1.01; the ceiling sits in the registry entry beside the address and has no setter. An unknown module's order is still refused as unknown, not on its price | `test_eachModuleHasItsOwnPriceCeiling`, `test_revert_aModuleWithNoRoomAbovePar`, `test_proposeThenAddAfterTheDelay` (the ceiling announced) |
+| Witness bytes at open and settle | Oversized calldata in a batch | At most `MAX_WITNESS_BYTES` (1,024): an open is rejected `WitnessTooLong` (refusal 25), a settle reverts with it | `test_witnessReachesTheModuleWithinItsLimit`, `test_revert_settleWitnessTooLong` |
+| Every module decision is reported as `TradeSettled` (its two shares, its reason, what was returned and the fee); `TradeVoided` is now only the operator's void | An off-chain reader mistakes a module's refund for a settle | The shares say it: a whole refund is (1,000,000, 0) with its reason | `test_moduleOnesTieIsARefund`, `test_lateSettleReadingIsAProvenVoid` |
+| `decide` gets the trade's id and the session key that signed it; the trade record carries that key | A module trusts a player's message it should not | The key is the one the vault recovered at open, inside the hashed record. A module checks a signature against it itself; the vault still pays only a share of what was locked | `test_aCloseTheTradesOwnKeySignedPaysItsShare` |
+
+The module interface changed, so module 1 is rebuilt and the launch vault's module 1 is not reused: its code hash is
+no longer pinned in the deploy script. `Order`, `Permission` and `EventReading` did not change, so the engine's
+signatures and builders' signing stand.
+
+### Findings
+
+**G-01 · Info · The cash-out door has no rule yet.** No module checks a player-signed close today. A future module that
+does must bind the close to the trade (its id), the share and a deadline, and refuse a key that is not the record's.
+
+**G-02 · Info · Each step rounds down to a cent.** The refunded part of the stake, of the fee, and the paid share are
+each rounded down; what rounds off stays in the event's pool (or, for the fee, in the fees), as every payout's remainder
+always has. A one-cent stake half refunded returns nothing. Off-chain code must restate the steps in the same order, in
+integers.
+
+**G-03 · Low · Little room is left.** The vault is 24,222 bytes, 354 under EIP-170. An audit fix that adds code may
+need code moved out first.
+
+### How it was checked
+
+- 314 unit, fuzz and audit tests pass (11 in `test/GradedResults.t.sol`, the settlement formula fuzzed at 50,001
+  runs), and the 8 invariant tests at 256 runs ×
+  100 calls with no reverts. The handler's toy module now also answers graded shares: across five 3,000-call seeds,
+  each but one paid at least one share, and the shadow ledger matched every time.
+- Gas per trade in a batch of 50: open 64,897 (+1,579), settle 39,981 (+3,440), mostly the record's session key, the
+  empty witness and the settlement arithmetic.
+- Not run on this version: Slither, the Kernel fork test, a testnet deploy.
