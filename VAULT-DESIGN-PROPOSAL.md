@@ -169,7 +169,8 @@ three-reading module, or 3 on the timed module; a settle by "first reading at or
   **Recommended: design it in now if cash-out is on your roadmap**, since adding it later means a new vault. It costs
   code size.
 - **D3. The longest trade you ever intend. Deferred** (owner, 16 December 2026): `silenceSeconds` stays 6 hours. It sets `silenceSeconds`, which is also how long a player waits for the
-  way out if the operator vanishes. **Recommended:** keep 6 hours unless a longer product is planned.
+  way out if the operator vanishes. **Recommended:** keep 6 hours unless a longer product is planned. For longer
+  trades, see "For later: trades longer than a few hours need a due time per trade" below.
 - **D4. Readings of other markets in the same event. Decided: no** (owner, 16 December 2026: if such markets exist
   later, publishing them is the oracle's responsibility). As recommended: no. A rule on two markets is a derived market
   whose line the oracle signs, as the F1 duel gap already is. Allowing other markets would move a safety check out of
@@ -187,6 +188,61 @@ three-reading module, or 3 on the timed module; a settle by "first reading at or
   - **What it costs:** F1 and Dota trades enter one reading later, and every market needs the accept-then-book path.
   - **Three checks first, not yet run:** nothing in module 2 is crypto-specific, including a paused Dota clock; module
     2's open gas, measured; and parked orders against the one-open-trade rule and F1's pit hold.
+
+### For later: trades longer than a few hours need a due time per trade (D3's follow-up)
+
+**Agreed as the way forward when longer trades are wanted** (owner, 17 December 2026). Not built: InstantVault v1 as
+deployed keeps the global window, and this needs a new vault.
+
+**Why the deployed vault caps trade length.** `exit()` opens on either of two clocks, both `silenceSeconds` (6 hours,
+`immutable`):
+
+- **Operator silence:** no operator call for 6 hours. This is the way out if the operator vanishes, and it has nothing
+  to do with trade length.
+- **A stuck trade:** the player's newest open trade (`Player.lastOpenAt`) is 6 hours old. This catches an operator that
+  is alive but sitting on one player's trades.
+
+The vault doesn't know when each trade is due, because a trade's length lives in its module's `terms`. So the
+stuck-trade clock uses one global window, and it opens on any trade still running at 6 hours. A trade longer than about
+5 hours would hand its player a free exit with the stake back while it is still undecided. The venue also refuses
+orders once the operator's last call is 5 hours old. Raising `silenceSeconds` would let longer trades in, but it makes
+every stuck player wait longer. It is the wrong fix.
+
+**The design: each trade carries its own due time.**
+
+1. **The module states each trade's longest wall-clock length.** `open` returns it as a new value (`dueSeconds`),
+   computed from the trade's terms. Each module keeps an `immutable` cap on it, so anyone can read the longest trade a
+   module can make, as with `maxLateCap` today.
+   - The length must include everything that can delay a result on that market. For a game clock, that's pauses, up to
+     the engine's own timeout for returning a paused trade. For a market with trading hours, it's a close spanning the
+     trade.
+2. **The vault turns it into a due time** when the trade opens: `dueBy = order.deadline + dueSeconds + stuckGrace`.
+   `stuckGrace` is a new constructor setting, the time the operator has to settle once a result exists (an hour, say).
+3. **The player record keeps one number:** the latest `dueBy` of their open trades. It is updated with a `max` on each
+   open. It replaces `lastOpenAt` in the same storage slot, so it costs no extra storage.
+4. **The stuck-trade exit opens once that time has passed**, that is, once the player's last-due trade is overdue. A
+   15-second trade and a 3-day trade can then share a vault.
+5. **The operator-silence exit stays on its own clock** of a few hours. It no longer limits trade length, so it can be
+   kept short, even shorter than 6 hours.
+
+**What else changes:**
+
+- **The rule-module interface** gains the extra return value, so every module is redeployed with the new vault.
+- **The venue** refuses an order whose `dueBy` would exceed what the module's cap allows. It also changes its "no order
+  near silence" rule to compare against the latest `dueBy`.
+- **The engine** has to carry long trades across restarts and through market closes: chain rows are made per boot
+  today, and the last 60 s of readings are kept in memory. Settling may need readings hours after entry.
+- **Cash-out (D2)** becomes far more useful once trades last hours or days, so the two belong in the same vault.
+
+**Cost:**
+
+- **Code size.** InstantVault v1 is 354 bytes under the contract size limit (EIP-170). The new setting, the `max` on
+  open and the changed exit check need room, which likely means trimming elsewhere.
+- **A new audit of `exit()`**, the one function players rely on when everything else fails.
+
+**When to do it:** as soon as a product needs trades longer than about 5 hours. Examples are day-long finance markets
+(an index or FX pair "up at the close"), event markets, or anything settling the next day. Until then the global 6
+hours costs nothing: today's trades last seconds to a minute.
 
 ## 6. Costs, stated up front
 
